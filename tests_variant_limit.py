@@ -74,6 +74,15 @@ class FakeStore:
             self.pvbu_calls.append(len(chunk))
             if self.faults.get("fail_chunk") == n:
                 raise RuntimeError("Shopify 502")
+            # The call times out AFTER Shopify applied it (all, or only the first `landed_then_timeout` variants).
+            lt = self.faults.get("landed_then_timeout")
+            if lt and lt[0] == n:
+                for e in chunk[:lt[1]]:
+                    v = self.variants.get(int(e["id"].rsplit("/", 1)[-1]))
+                    for k, val in e.items():
+                        if k != "id":
+                            v[k] = val
+                raise httpx.ReadTimeout("timed out")
             if self.faults.get("user_error_chunk") == n:
                 return {"productVariantsBulkUpdate": {"productVariants": None,
                                                       "userErrors": [{"field": ["variants"], "message": "bad"}]}}
@@ -90,6 +99,10 @@ class FakeStore:
                             v[k] = val
                 done.append({"id": e["id"]})
             if self.faults.get("short_confirm"):
+                done = done[:-1]
+            if self.faults.get("short_confirm_and_lost"):
+                last = chunk[-1]["id"]
+                self.variants[int(last.rsplit("/", 1)[-1])]["price"] = "10.00"
                 done = done[:-1]
             return {"productVariantsBulkUpdate": {"productVariants": done, "userErrors": []}}
         if "variantsReadBack" in query:
@@ -163,10 +176,16 @@ s = FakeStore(130, read_fails=True); install(s)
 out = upd(variants=prices(130))
 check("read-back fails: UNVERIFIED", out.startswith("Error: UNVERIFIED"), out[:200])
 
-# 7. Shopify confirms fewer variants than sent.
+# 7. Shopify confirms fewer variants than sent, but all 130 landed: the read-back says so, it is a success.
 s = FakeStore(130, short_confirm=True); install(s)
 out = upd(variants=prices(130))
-check("short confirmation: error", out.startswith("Error: NOT WRITTEN") and "confirmed 129 of 130" in out, out[:200])
+res = json.loads(out) if not out.startswith("Error") else {}
+check("short confirmation, all landed: verified, chunk marked recovered", res.get("verified") is True and res.get("_recovered_chunks") == [1], out[:200])
+
+# 7b. Fewer confirmed AND one really missing: partly written, with the count.
+s = FakeStore(130, short_confirm_and_lost=True); install(s)
+out = upd(variants=prices(130))
+check("short confirmation, one lost: PARTIALLY WRITTEN 129 of 130", out.startswith("Error: PARTIALLY WRITTEN") and "129 of its 130" in out, out[:250])
 
 # 8. A variant without an id / unknown key / duplicates: refused, nothing written.
 s = FakeStore(130); install(s); before = s.snapshot()
@@ -205,6 +224,22 @@ check("  ... all 300 written", all(v["price"] == "12.95" for v in s.variants.val
 s = FakeStore(300, fail_chunk=2); install(s)
 out = run(server.shopify_bulk_update_variants(server.BulkUpdateVariantsInput(product_id=PID, variants=prices(300))))
 check("chunk 2 fails: PARTIALLY WRITTEN with counts", out.startswith("Error: PARTIALLY WRITTEN") and "250 of 300" in out, out[:250])
+
+# 13b. Chunk 2 times out but Shopify applied it: read back, counted as written, the run finishes verified.
+s = FakeStore(300, landed_then_timeout=(2, 50)); install(s)
+out = run(server.shopify_bulk_update_variants(server.BulkUpdateVariantsInput(product_id=PID, variants=prices(300))))
+res = json.loads(out) if not out.startswith("Error") else {}
+check("time-out after the write landed: verified, not 'NOT WRITTEN'", res.get("verified") is True and res.get("_recovered_chunks") == [2], out[:250])
+
+# 13c. Chunk 1 times out after half of it landed: PARTIALLY WRITTEN with the count, chunk 2 never sent.
+s = FakeStore(300, landed_then_timeout=(1, 100)); install(s)
+out = run(server.shopify_bulk_update_variants(server.BulkUpdateVariantsInput(product_id=PID, variants=prices(300))))
+check("time-out after part landed: PARTIALLY WRITTEN 100 of 250, chunk 2 not sent", out.startswith("Error: PARTIALLY WRITTEN") and "100 of its 250" in out and s.pvbu_calls == [250], out[:250])
+
+# 13d. Chunk 1 fails and its read-back fails too: UNKNOWN, never "NOT WRITTEN".
+s = FakeStore(300, fail_chunk=1, read_fails=True); install(s)
+out = run(server.shopify_bulk_update_variants(server.BulkUpdateVariantsInput(product_id=PID, variants=prices(300))))
+check("failure + read-back failure: UNKNOWN", out.startswith("Error: UNKNOWN"), out[:250])
 
 # 14. The first chunk has userErrors: NOT WRITTEN, no second chunk sent.
 s = FakeStore(300, user_error_chunk=1); install(s)
