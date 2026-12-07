@@ -597,7 +597,7 @@ async def _write_variants_verified(product_id: int, inputs: List[Dict[str, Any]]
 
 _BIG_VARIANT_FIELDS = """
   id title price compareAtPrice sku barcode taxable inventoryPolicy inventoryQuantity position
-  product { id } selectedOptions { name value } media(first: 1) { nodes { id } }
+  product { id } selectedOptions { name value } media(first: 1) { nodes { id } } image { id }
 """
 
 _PRODUCT_FULL_QUERY = """
@@ -607,7 +607,7 @@ query productFull($id: ID!) {
     seo { title description }
     variantsCount { count }
     options { id name position optionValues { id name } }
-    media(first: 250) { pageInfo { hasNextPage } nodes { id ... on MediaImage { image { id } } } }
+    media(first: 250) { pageInfo { hasNextPage } nodes { id ... on MediaImage { image { id url } } } }
     variants(first: 250) { pageInfo { hasNextPage endCursor } nodes { %s } }
   }
 }
@@ -638,9 +638,28 @@ mutation productOptionUpdate($productId: ID!, $option: OptionUpdateInput!, $opti
 """
 
 
-async def _read_full_product(product_id: int) -> Dict[str, Any]:
+def _url_key(u: Any) -> Optional[str]:
+    """A CDN file URL without its query string (?v=...), to match a REST image to a GraphQL media by its file."""
+    u = str(u or "").split("?", 1)[0].strip().lower()
+    return u or None
+
+
+def _image_num(gid: Any) -> Optional[int]:
+    """The REST image id inside a gid://shopify/ProductImage/<n>, else None."""
+    g = str(gid or "")
+    if g.startswith("gid://shopify/ProductImage/") and g.rsplit("/", 1)[-1].isdigit():
+        return int(g.rsplit("/", 1)[-1])
+    return None
+
+
+async def _read_full_product(product_id: int, rest_images: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
     """Every variant of a product (paginated), its options, its fields and its image <-> media map. Raises when the
-    read is incomplete: fewer variants than Shopify counts, more than 250 media, a missing product."""
+    read is incomplete: fewer variants than Shopify counts, more than 250 media, a missing product.
+
+    The image <-> media map is built only from proofs, each of which names both ids: the media's own image id when it
+    is a ProductImage id, the media's file URL equal to a REST image's file URL, and a variant that shows both an
+    image id and a media id. A media or image that two proofs give different partners is left out of the map
+    (`map_conflicts`): a write that needs it is refused, never guessed."""
     gid = f"gid://shopify/Product/{product_id}"
     d = await _graphql(_PRODUCT_FULL_QUERY, variables={"id": gid})
     p = d.get("product")
@@ -664,24 +683,61 @@ async def _read_full_product(product_id: int) -> Dict[str, Any]:
     total = (p.get("variantsCount") or {}).get("count")
     if not isinstance(total, int) or total != len(nodes):
         raise RuntimeError(f"read {len(nodes)} variants but Shopify counts {total}")
-    media_to_image: Dict[str, int] = {}
-    image_to_media: Dict[int, str] = {}
+    if rest_images is None:
+        try:
+            rest_images = list((await _request("GET", f"products/{product_id}/images.json")).get("images") or [])
+        except Exception as e:
+            logger.warning(f"images of product {product_id} could not be read for the image map: {e}")
+            rest_images = []
+    pairs: List[tuple] = []
+    by_url = {}
+    for im in rest_images or []:
+        k = _url_key((im or {}).get("src"))
+        if k and isinstance(im.get("id"), int):
+            by_url.setdefault(k, set()).add(im["id"])
     for m in media.get("nodes") or []:
-        iid = str(((m or {}).get("image") or {}).get("id") or "")
-        if m.get("id") and iid.startswith("gid://shopify/ProductImage/"):
-            n = int(iid.rsplit("/", 1)[-1])
-            media_to_image[m["id"]] = n
-            image_to_media[n] = m["id"]
+        mid = (m or {}).get("id")
+        if not mid:
+            continue
+        image = (m or {}).get("image") or {}
+        n = _image_num(image.get("id"))
+        if n is not None:
+            pairs.append((mid, n))
+        found = by_url.get(_url_key(image.get("url")) or "", set())
+        if len(found) == 1:
+            pairs.append((mid, next(iter(found))))
     options = sorted(p.get("options") or [], key=lambda o: o.get("position") or 0)
     names = [o.get("name") for o in options]
     variants = []
     for v in nodes:
         sel = {x.get("name"): x.get("value") for x in v.get("selectedOptions") or []}
         mids = [m.get("id") for m in ((v.get("media") or {}).get("nodes") or []) if m.get("id")]
+        own = _image_num((v.get("image") or {}).get("id"))
+        if mids and own is not None:
+            pairs.append((mids[0], own))
         variants.append({**v, "_num": int(str(v["id"]).rsplit("/", 1)[-1]), "_opts": [sel.get(n) for n in names],
-                         "_media": mids[0] if mids else None})
+                         "_media": mids[0] if mids else None, "_own_img": own})
+    m2i: Dict[str, set] = {}
+    i2m: Dict[int, set] = {}
+    for mid, n in pairs:
+        m2i.setdefault(mid, set()).add(n)
+        i2m.setdefault(n, set()).add(mid)
+    media_to_image: Dict[str, int] = {}
+    image_to_media: Dict[int, str] = {}
+    conflicts: List[str] = []
+    for mid, ns in m2i.items():
+        n = next(iter(ns))
+        if len(ns) == 1 and len(i2m[n]) == 1:
+            media_to_image[mid] = n
+            image_to_media[n] = mid
+        else:
+            conflicts.append(f"{mid} -> {sorted(ns)}")
+    for v in variants:
+        # The variant's image: its own image id when Shopify gives one, else its media through the proven map.
+        v["_img"] = v["_own_img"] if v["_own_img"] is not None else media_to_image.get(v["_media"]) if v["_media"] else None
     return {"gid": gid, "p": p, "options": options, "variants": variants,
-            "media_to_image": media_to_image, "image_to_media": image_to_media}
+            "media_to_image": media_to_image, "image_to_media": image_to_media, "map_conflicts": conflicts,
+            "media_count": len(media.get("nodes") or [])}
 
 
 def _rest_variant(product_id: int, v: Dict[str, Any], full: Dict[str, Any]) -> Dict[str, Any]:
@@ -693,7 +749,7 @@ def _rest_variant(product_id: int, v: Dict[str, Any], full: Dict[str, Any]) -> D
             "taxable": v.get("taxable"), "inventory_policy": str(pol).lower() if pol else None,
             "inventory_quantity": v.get("inventoryQuantity"), "position": v.get("position"),
             "option1": o[0], "option2": o[1], "option3": o[2],
-            "image_id": full["media_to_image"].get(v["_media"]) if v.get("_media") else None,
+            "image_id": v.get("_img"),
             "admin_graphql_api_id": v.get("id")}
 
 
@@ -884,14 +940,14 @@ async def _write_big_product(pid: int, fields: Dict[str, Any], schedule: bool, m
             elif k == "image_id":
                 want = v[k]
                 if want is None:
-                    if cur["_media"]:
+                    if cur["_media"] or cur["_img"] is not None:
                         refuse.append(f"variant {num} image_id null (unlinking an image cannot be written on such a product)")
                     continue
                 if not str(want).isdigit() or int(want) not in full["image_to_media"]:
                     refuse.append(f"variant {num} image_id {want} is not an image of this product")
                     continue
                 mid = full["image_to_media"][int(want)]
-                if mid != cur["_media"]:
+                if cur["_img"] != int(want):
                     entry["mediaId"] = mid
             else:
                 refuse.append(f"variant {num} {k}")
@@ -1120,10 +1176,15 @@ async def shopify_get_product(params: GetProductInput) -> str:
             elif total > len(variants):
                 why = None
                 try:
-                    full = await _read_full_product(params.product_id)
+                    full = await _read_full_product(params.product_id, prod.get("images"))
                     bad = _cross_check_rest(variants, full)
                     if bad:
-                        why = f"the cross-check against REST failed ({'; '.join(bad[:5])})"
+                        fv = full["variants"]
+                        seen = (f"GraphQL showed an image id on {sum(1 for x in fv if x['_own_img'] is not None)} and a "
+                                f"media on {sum(1 for x in fv if x['_media'])} of {len(fv)} variants; "
+                                f"{len(full['media_to_image'])} of {full['media_count']} media mapped to an image"
+                                + (f"; conflicting proofs: {'; '.join(full['map_conflicts'][:3])}" if full["map_conflicts"] else ""))
+                        why = f"the cross-check against REST failed ({'; '.join(bad[:5])}; {seen})"
                 except Exception as e:
                     why = f"the full read through GraphQL failed ({str(e)[:200]})"
                 if why is None:
