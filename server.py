@@ -329,6 +329,273 @@ def _fmt(data: Any) -> str:
     return json.dumps(data, indent=2, default=str)
 
 
+# ---------------------------------------------------------------------------
+# VARIANT WRITES: never report success without a read-back
+#
+# Shopify's REST product endpoint returns at most 100 variants and refuses to
+# write a product with more than 100. A tool that falls back to GraphQL for such
+# a product may only say "done" for what it really wrote and read back
+# (7-12-2026: shopify_update_product on a 100+ variant product answered success,
+# dropped the title, description, option names and option values it was sent, and
+# wrote nothing). Rules:
+#   - every key a caller sends is either written or refused: never dropped;
+#   - productVariantsBulkUpdate runs in chunks of VARIANT_BULK_CHUNK;
+#   - after writing, every variant is read back and compared; a difference, or a
+#     chunk that failed after others were written, is an error that says what
+#     was and was not written.
+# ---------------------------------------------------------------------------
+
+REST_VARIANT_LIMIT = 100
+VARIANT_BULK_CHUNK = 250
+
+# Variant keys productVariantsBulkUpdate can write, by either spelling (REST snake_case or GraphQL camelCase).
+_VARIANT_KEY_TO_GQL = {
+    "price": "price",
+    "compare_at_price": "compareAtPrice", "compareAtPrice": "compareAtPrice",
+    "sku": "sku", "barcode": "barcode", "taxable": "taxable",
+    "inventory_policy": "inventoryPolicy", "inventoryPolicy": "inventoryPolicy",
+}
+
+_PVBU_MUTATION = """
+mutation productVariantsBulkUpdate($productId: ID!, $variants: [ProductVariantsBulkInput!]!) {
+  productVariantsBulkUpdate(productId: $productId, variants: $variants) {
+    product { id title }
+    productVariants { id }
+    userErrors { field message }
+  }
+}
+"""
+
+_VARIANT_READ_QUERY = """
+query variantsReadBack($ids: [ID!]!) {
+  nodes(ids: $ids) {
+    ... on ProductVariant { id price compareAtPrice sku barcode taxable inventoryPolicy product { id } }
+  }
+}
+"""
+
+
+class VariantWriteError(RuntimeError):
+    """A variant write that did not (fully) land. The message says what was written and what was not."""
+
+
+def _variant_gid(vid: Any) -> str:
+    return f"gid://shopify/ProductVariant/{vid}"
+
+
+def _variant_inputs(variants: List[Dict[str, Any]], zero_compare_clears: bool = False) -> "tuple[List[Dict[str, Any]], List[str]]":
+    """Caller variant dicts -> ProductVariantsBulkInput, plus every key that cannot be written (never dropped).
+
+    zero_compare_clears: a REST-style compare_at_price of "0.00"/0 means "no compare-at" (shopify_update_product's
+    old fallback did the same)."""
+    inputs: List[Dict[str, Any]] = []
+    problems: List[str] = []
+    seen: set = set()
+    for i, v in enumerate(variants or []):
+        if not isinstance(v, dict):
+            problems.append(f"variants[{i}] is not an object")
+            continue
+        vid = v.get("id")
+        if vid is None or not str(vid).strip().isdigit():
+            problems.append(f"variants[{i}] has no numeric id")
+            continue
+        vid = int(str(vid).strip())
+        if vid in seen:
+            problems.append(f"variant {vid} is listed twice")
+            continue
+        seen.add(vid)
+        entry: Dict[str, Any] = {"id": _variant_gid(vid)}
+        for key, val in v.items():
+            if key == "id":
+                continue
+            g = _VARIANT_KEY_TO_GQL.get(key)
+            if g is None:
+                problems.append(f"variant {vid}: {key}")
+                continue
+            if g == "price":
+                if val is None or str(val).strip() == "":
+                    problems.append(f"variant {vid}: price is empty")
+                    continue
+                val = str(val)
+            elif g == "compareAtPrice":
+                if val is None or val == "" or (zero_compare_clears and val in ("0.00", "0", 0, 0.0)):
+                    val = None
+                else:
+                    val = str(val)
+            elif g == "inventoryPolicy" and isinstance(val, str):
+                val = val.upper()
+            elif g in ("sku", "barcode") and val is not None:
+                val = str(val)
+            entry[g] = val
+        if len(entry) == 1:
+            problems.append(f"variant {vid}: nothing to write")
+            continue
+        inputs.append(entry)
+    return inputs, problems
+
+
+def _money_equal(want: Any, got: Any) -> bool:
+    """Two money values (strings or numbers) equal to the cent; None and 0 both mean "none" for a compare-at."""
+    def num(x: Any) -> Optional[float]:
+        if x is None or x == "":
+            return None
+        try:
+            return round(float(x), 2)
+        except (TypeError, ValueError):
+            return None
+    a, b = num(want), num(got)
+    if a in (None, 0.0) and b in (None, 0.0):
+        return True
+    return a is not None and b is not None and abs(a - b) < 0.005
+
+
+def _variant_differences(want: Dict[str, Any], got: Optional[Dict[str, Any]], product_gid: str) -> List[str]:
+    if not got or not got.get("id"):
+        return ["not found on read-back"]
+    if ((got.get("product") or {}).get("id")) != product_gid:
+        return ["belongs to another product"]
+    out = []
+    for key, val in want.items():
+        if key == "id":
+            continue
+        have = got.get(key)
+        if key in ("price", "compareAtPrice"):
+            ok = _money_equal(val, have)
+        elif key == "inventoryPolicy":
+            ok = str(val or "").upper() == str(have or "").upper()
+        elif key in ("sku", "barcode"):
+            ok = (val or "") == (have or "")
+        else:
+            ok = val == have
+        if not ok:
+            out.append(f"{key} is {have!r}, sent {val!r}")
+    return out
+
+
+async def _read_back_variants(product_id: int, inputs: List[Dict[str, Any]]) -> List[str]:
+    """Read every written variant back (nodes, VARIANT_BULK_CHUNK per query) and list what differs from what was sent."""
+    product_gid = f"gid://shopify/Product/{product_id}"
+    found: Dict[str, Dict[str, Any]] = {}
+    ids = [e["id"] for e in inputs]
+    for i in range(0, len(ids), VARIANT_BULK_CHUNK):
+        d = await _graphql(_VARIANT_READ_QUERY, variables={"ids": ids[i:i + VARIANT_BULK_CHUNK]})
+        for n in d.get("nodes") or []:
+            if isinstance(n, dict) and n.get("id"):
+                found[n["id"]] = n
+    diffs = []
+    for e in inputs:
+        for d in _variant_differences(e, found.get(e["id"]), product_gid):
+            diffs.append(f"{e['id'].rsplit('/', 1)[-1]}: {d}")
+    return diffs
+
+
+async def _chunk_landed(product_id: int, chunk: List[Dict[str, Any]]) -> Optional[int]:
+    """How many variants of one chunk read back with the values that were sent (None: the read-back failed)."""
+    try:
+        diffs = await _read_back_variants(product_id, chunk)
+    except Exception as e:
+        logger.warning(f"read-back of a failed chunk on product {product_id} failed: {e}")
+        return None
+    off = {d.split(":", 1)[0] for d in diffs}
+    return sum(1 for e in chunk if e["id"].rsplit("/", 1)[-1] not in off)
+
+
+async def _write_variants_verified(product_id: int, inputs: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """productVariantsBulkUpdate in chunks of VARIANT_BULK_CHUNK, then a read-back of every variant.
+
+    Raises VariantWriteError when a chunk fails (saying how many variants show the new values, as read back; a
+    count is never taken from Shopify's confirmation alone) or when the read-back differs from what was sent. A chunk whose call failed in transit (time-out, 5xx, a short confirmation)
+    may still have landed, so it is read back before anything is said: all its variants show the new values -> it
+    counts as written and the run goes on; none -> not written; some -> partly; the read-back fails -> UNKNOWN."""
+    product_gid = f"gid://shopify/Product/{product_id}"
+    chunks = [inputs[i:i + VARIANT_BULK_CHUNK] for i in range(0, len(inputs), VARIANT_BULK_CHUNK)]
+    written = 0
+    recovered: List[int] = []
+
+    async def stop(n: int, why: str, landed: Optional[int]) -> VariantWriteError:
+        """The failure message. Every count in it comes from a read-back, never from Shopify's confirmation alone:
+        a chunk Shopify confirmed may still have stored nothing, so the chunks before the failed one are read back
+        here too. A read-back that fails makes the answer UNKNOWN."""
+        size = len(chunks[n - 1])
+        earlier: Optional[int] = 0
+        parts = []
+        if written:
+            earlier = await _chunk_landed(product_id, inputs[:written])
+            if earlier is None:
+                parts.append(f"chunks 1-{n - 1} ({written} variants): Shopify confirmed them, NOT read back (the "
+                             f"read-back failed): treat as UNKNOWN")
+            else:
+                parts.append(f"chunks 1-{n - 1}: Shopify confirmed {written} variants, the read-back shows {earlier} "
+                             f"of them with the new values")
+        if landed is None:
+            parts.append(f"whether chunk {n} landed is unknown (its read-back failed too)")
+        else:
+            parts.append(f"chunk {n} was read back: {landed} of its {size} variants show the new values, "
+                         f"{size - landed} do not")
+        if earlier is None or landed is None:
+            head, total = "UNKNOWN", "Check the product before relying on it."
+        else:
+            seen = earlier + landed
+            head = "NOT WRITTEN" if seen == 0 else "PARTIALLY WRITTEN"
+            total = f"In all {seen} of {len(inputs)} variants show the new values."
+        return VariantWriteError(
+            f"{head}: product {product_id}: chunk {n} of {len(chunks)} ({size} variants) failed: {why}; "
+            f"{'; '.join(parts)}. {total} Nothing after chunk {n} was sent.")
+
+    for n, chunk in enumerate(chunks, 1):
+        try:
+            d = await _graphql(_PVBU_MUTATION, variables={"productId": product_gid, "variants": chunk})
+        except Exception as e:
+            # The call failed in transit: Shopify may have applied it anyway. Read it back before saying anything.
+            landed = await _chunk_landed(product_id, chunk)
+            if landed == len(chunk):
+                written += len(chunk)
+                recovered.append(n)
+                continue
+            raise await stop(n, str(e)[:300], landed)
+        res = d.get("productVariantsBulkUpdate") or {}
+        if res.get("userErrors"):
+            # A userError is Shopify refusing the input; it should write none of the chunk, but the answer still
+            # comes from a read-back, not from that expectation.
+            raise await stop(n, json.dumps(res["userErrors"])[:300], await _chunk_landed(product_id, chunk))
+        got = res.get("productVariants")
+        if not isinstance(got, list) or len(got) != len(chunk):
+            landed = await _chunk_landed(product_id, chunk)
+            if landed == len(chunk):
+                written += len(chunk)
+                recovered.append(n)
+                continue
+            raise await stop(n, f"Shopify confirmed {len(got) if isinstance(got, list) else 'no'} of {len(chunk)} variants", landed)
+        written += len(chunk)
+
+    try:
+        diffs = await _read_back_variants(product_id, inputs)
+    except Exception as e:
+        raise VariantWriteError(
+            f"UNVERIFIED: product {product_id}: {written} variants were sent and Shopify accepted them, but the "
+            f"read-back failed ({str(e)[:200]}). Check the product before relying on it.")
+    if diffs:
+        raise VariantWriteError(
+            f"WRITE DID NOT LAND: product {product_id}: {written} variants were sent, but the read-back differs for "
+            f"{len(diffs)}: {'; '.join(diffs[:10])}{' ...' if len(diffs) > 10 else ''}")
+    out: Dict[str, Any] = {"updated_variants": written, "chunks": len(chunks), "verified": True}
+    if recovered:
+        out["_recovered_chunks"] = recovered
+        out["_note"] = "These chunks answered with an error but the read-back shows every variant written."
+    return out
+
+
+def _is_rest_variant_limit(err: Exception) -> bool:
+    """Shopify's REST refusal for a product with more than 100 variants."""
+    body = str(err)
+    if isinstance(err, httpx.HTTPStatusError):
+        try:
+            body = json.dumps(err.response.json())
+        except Exception:
+            body = err.response.text
+    return "more than 100 variants" in body or "2024-04 or later" in body
+
+
 # ═══════════════════════════════════════════════════════════════════════════
 # PRODUCTS
 # ═══════════════════════════════════════════════════════════════════════════
@@ -373,10 +640,40 @@ class GetProductInput(BaseModel):
     annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
 )
 async def shopify_get_product(params: GetProductInput) -> str:
-    """Retrieve a single product by ID, including all variants and images."""
+    """Retrieve a single product by ID, with its variants (REST: at most 100) and images.
+
+    When the variant list is cut off at 100, the answer says so: `_variants_truncated` (true, or "unknown" when the
+    total could not be read) and `_variants_total`. A product with more than 100 variants cannot be written through
+    REST: use shopify_bulk_update_variants for its variants."""
     try:
         data = await _request("GET", f"products/{params.product_id}.json")
-        return _fmt(data.get("product", data))
+        prod = data.get("product", data)
+        variants = prod.get("variants") if isinstance(prod, dict) else None
+        if isinstance(variants, list) and len(variants) >= REST_VARIANT_LIMIT:
+            total = None
+            try:
+                d = await _graphql(
+                    "query variantsCount($id: ID!) { product(id: $id) { variantsCount { count } } }",
+                    variables={"id": f"gid://shopify/Product/{params.product_id}"},
+                )
+                total = (((d.get("product") or {}).get("variantsCount")) or {}).get("count")
+            except Exception as e:
+                logger.warning(f"variantsCount for product {params.product_id} could not be read: {e}")
+            if not isinstance(total, int):
+                prod["_variants_truncated"] = "unknown"
+                prod["_variants_note"] = (
+                    f"REST lists at most {REST_VARIANT_LIMIT} variants and the total could not be read: this list may be "
+                    "incomplete. Do not plan a write from it.")
+            elif total > len(variants):
+                prod["_variants_truncated"] = True
+                prod["_variants_total"] = total
+                prod["_variants_note"] = (
+                    f"Only the first {len(variants)} of {total} variants are listed (REST limit). Shopify's REST product "
+                    "endpoint cannot write this product: shopify_update_product then writes only variant price, compare-at, "
+                    "SKU, barcode, taxable and inventory policy (sent alone), or use shopify_bulk_update_variants.")
+            else:
+                prod["_variants_total"] = total
+        return _fmt(prod)
     except Exception as e:
         return _error(e)
 
@@ -666,67 +963,16 @@ async def shopify_update_product(params: UpdateProductInput) -> str:
         try:
             data = await _request("PUT", f"products/{params.product_id}.json", body={"product": product})
         except Exception as rest_err:
-            # Extract error body from HTTPStatusError to detect 100-variant limit
-            err_body_str = str(rest_err)
-            if isinstance(rest_err, httpx.HTTPStatusError):
-                try:
-                    err_body_str = json.dumps(rest_err.response.json())
-                except Exception:
-                    err_body_str = rest_err.response.text
-            # Fallback: if REST fails due to 100+ variant limit AND user is only updating variants
-            # (plus optional simple product fields), try GraphQL productVariantsBulkUpdate
-            if ("more than 100 variants" in err_body_str or "2024-04 or later" in err_body_str) and params.variants:
-                # Map REST variant dicts to GraphQL ProductVariantsBulkInput
-                gql_variants = []
-                for v in params.variants:
-                    vid = v.get("id")
-                    if vid is None:
-                        continue
-                    entry: Dict[str, Any] = {"id": f"gid://shopify/ProductVariant/{vid}"}
-                    # Translate snake_case to camelCase for GraphQL
-                    if "price" in v:
-                        entry["price"] = str(v["price"])
-                    if "compare_at_price" in v:
-                        # null/None explicitly clears; also accept "0.00" or "" to clear
-                        cap = v["compare_at_price"]
-                        entry["compareAtPrice"] = None if cap in (None, "", "0.00", "0", 0) else str(cap)
-                    if "compareAtPrice" in v:
-                        entry["compareAtPrice"] = v["compareAtPrice"]
-                    if "barcode" in v:
-                        entry["barcode"] = v["barcode"]
-                    if "sku" in v:
-                        entry["sku"] = v["sku"]
-                    if "taxable" in v:
-                        entry["taxable"] = v["taxable"]
-                    if "inventory_policy" in v:
-                        entry["inventoryPolicy"] = v["inventory_policy"].upper() if isinstance(v["inventory_policy"], str) else v["inventory_policy"]
-                    gql_variants.append(entry)
-
-                if not gql_variants:
-                    raise rest_err  # re-raise original if nothing to update
-
-                product_gid = f"gid://shopify/Product/{params.product_id}"
-                mutation = """
-                mutation productVariantsBulkUpdate($productId: ID!, $variants: [ProductVariantsBulkInput!]!) {
-                  productVariantsBulkUpdate(productId: $productId, variants: $variants) {
-                    product { id title }
-                    productVariants { id price compareAtPrice }
-                    userErrors { field message }
-                  }
-                }
-                """
-                gql_data = await _graphql(mutation, variables={"productId": product_gid, "variants": gql_variants})
-                gql_result = gql_data.get("productVariantsBulkUpdate", {})
-                if gql_result.get("userErrors"):
-                    return _error(Exception(f"GraphQL bulk update errors: {json.dumps(gql_result['userErrors'])}"))
-                return _fmt({
-                    "product_id": params.product_id,
-                    "_fallback": "productVariantsBulkUpdate (REST 100-variant limit)",
-                    "updated_variants": len(gql_result.get("productVariants", [])),
-                    "product": gql_result.get("product"),
-                })
-            # Re-raise if not a 100-variant issue or nothing to fall back to
-            raise
+            if not _is_rest_variant_limit(rest_err):
+                raise
+            # Shopify's REST product endpoint refuses a product with more than 100 variants, and it refuses the WHOLE
+            # PUT, so nothing of it was written. The only part this connector can write another way is the variant
+            # fields productVariantsBulkUpdate knows (price, compare-at, sku, barcode, taxable, inventory policy).
+            # Anything else in the call (title, body, options, option1-3, image_id, a status, a schedule) is NOT
+            # silently dropped: then nothing is written and the answer names what could not be (7-12-2026: a push
+            # of title + body + options + variant option1/image_id on a 101+ variant product came back "updated"
+            # while not one field had changed).
+            return await _update_over_variant_limit(params, product, schedule_date, metafields_result)
 
         # If scheduling, now fire the GraphQL publishablePublish with publishDate
         if schedule_date:
@@ -759,6 +1005,48 @@ async def shopify_update_product(params: UpdateProductInput) -> str:
         return _fmt(result)
     except Exception as e:
         return _error(e)
+
+
+async def _update_over_variant_limit(params: "UpdateProductInput", product: Dict[str, Any],
+                                     schedule_date: Optional[str], metafields_result: Optional[Dict[str, Any]]) -> str:
+    """shopify_update_product on a product REST will not write (more than REST_VARIANT_LIMIT variants).
+
+    Writes the variants through GraphQL (chunked, read back) only when the call holds nothing else; otherwise
+    writes nothing and says what could not be written."""
+    pid = params.product_id
+    other = [k for k in product if k != "variants"]
+    if schedule_date:
+        other = [k for k in other if k != "status"] + ["status + scheduled publish (published_at)"]
+    inputs, problems = _variant_inputs(params.variants or [], zero_compare_clears=True)
+    not_writable = other + problems
+    mf_note = ""
+    if metafields_result:
+        mf_note = (" The metafields in this call were handled BEFORE this refusal (see _metafields): "
+                   + json.dumps(metafields_result, default=str)[:300])
+    if not params.variants:
+        return (f"Error: NOT WRITTEN: product {pid} has more than {REST_VARIANT_LIMIT} variants and Shopify's REST "
+                f"product endpoint refuses to write it. Not written: {', '.join(other) or 'nothing was sent'}. "
+                f"This connector cannot write these fields on such a product yet.{mf_note}")
+    if not_writable:
+        shown = not_writable[:15]
+        more = f" (+{len(not_writable) - 15} more)" if len(not_writable) > 15 else ""
+        return (f"Error: NOT WRITTEN: product {pid} has more than {REST_VARIANT_LIMIT} variants and Shopify's REST "
+                f"product endpoint refuses to write it. Only these variant fields can be written on such a product "
+                f"(through productVariantsBulkUpdate): price, compare_at_price, sku, barcode, taxable, "
+                f"inventory_policy. Nothing was written, because this call also holds what cannot be: "
+                f"{'; '.join(shown)}{more}. Send the variant fields alone to write them.{mf_note}")
+    try:
+        res = await _write_variants_verified(pid, inputs)
+    except VariantWriteError as e:
+        return f"Error: {e}{mf_note}"
+    out: Dict[str, Any] = {
+        "product_id": pid,
+        "_fallback": f"productVariantsBulkUpdate (REST {REST_VARIANT_LIMIT}-variant limit), read back",
+        **res,
+    }
+    if metafields_result:
+        out["_metafields"] = metafields_result
+    return _fmt(out)
 
 
 class DeleteProductInput(BaseModel):
@@ -809,41 +1097,23 @@ async def shopify_bulk_update_variants(params: BulkUpdateVariantsInput) -> str:
     Example: remove compareAtPrice on all variants:
       variants=[{"id": 123, "compareAtPrice": null}, {"id": 456, "compareAtPrice": null}, ...]
 
-    Works on products with any number of variants (unlike REST which fails at 100+).
+    Works on products with any number of variants (unlike REST which fails at 100+): sent in chunks of 250
+    (Shopify's maximum per call) and every variant is read back. A key it cannot write (option1, image_id, ...)
+    refuses the whole call instead of being dropped; a chunk that fails says what was already written.
     """
     try:
-        product_gid = f"gid://shopify/Product/{params.product_id}"
-        gql_variants = []
-        for v in params.variants:
-            vid = v.get("id")
-            if vid is None:
-                continue
-            entry: Dict[str, Any] = {"id": f"gid://shopify/ProductVariant/{vid}"}
-            for key in ("price", "compareAtPrice", "barcode", "sku", "taxable", "inventoryPolicy"):
-                if key in v:
-                    entry[key] = v[key]
-            gql_variants.append(entry)
-
-        mutation = """
-        mutation productVariantsBulkUpdate($productId: ID!, $variants: [ProductVariantsBulkInput!]!) {
-          productVariantsBulkUpdate(productId: $productId, variants: $variants) {
-            product { id title }
-            productVariants { id price compareAtPrice }
-            userErrors { field message }
-          }
-        }
-        """
-        data = await _graphql(mutation, variables={"productId": product_gid, "variants": gql_variants})
-        result = data.get("productVariantsBulkUpdate", {})
-        if result.get("userErrors"):
-            return _error(Exception(f"Bulk update errors: {json.dumps(result['userErrors'])}"))
-        # Only return summary to keep response small
-        variant_count = len(result.get("productVariants", []))
-        return _fmt({
-            "product_id": params.product_id,
-            "updated_variants": variant_count,
-            "product": result.get("product"),
-        })
+        inputs, problems = _variant_inputs(params.variants)
+        if problems:
+            return (f"Error: NOT WRITTEN: product {params.product_id}: these cannot be written by this tool "
+                    f"(supported: price, compareAtPrice, sku, barcode, taxable, inventoryPolicy): "
+                    f"{'; '.join(problems[:15])}{' ...' if len(problems) > 15 else ''}. Nothing was written.")
+        if not inputs:
+            return f"Error: NOT WRITTEN: product {params.product_id}: no variants were given."
+        try:
+            res = await _write_variants_verified(params.product_id, inputs)
+        except VariantWriteError as e:
+            return f"Error: {e}"
+        return _fmt({"product_id": params.product_id, **res})
     except Exception as e:
         return _error(e)
 
@@ -940,35 +1210,33 @@ async def shopify_bulk_edit_products(params: BulkEditProductsInput) -> str:
                     v = getattr(item, f)
                     if v is not None:
                         product[f] = v
-                if product:
-                    await _request("PUT", f"products/{item.product_id}.json",
-                                   body={"product": {"id": item.product_id, **product}})
+                # Variants are checked BEFORE anything is sent: a key that cannot be written refuses this product's
+                # edit instead of being dropped after its scalar fields were already written.
+                inputs: List[Dict[str, Any]] = []
                 if item.variants:
-                    gql_variants = []
-                    for v in item.variants:
-                        vid = v.get("id")
-                        if vid is None:
-                            continue
-                        entry: Dict[str, Any] = {"id": f"gid://shopify/ProductVariant/{vid}"}
-                        for key in ("price", "compareAtPrice", "barcode", "sku", "taxable", "inventoryPolicy"):
-                            if key in v:
-                                entry[key] = v[key]
-                        gql_variants.append(entry)
-                    if gql_variants:
-                        mutation = """
-                        mutation pvbu($productId: ID!, $variants: [ProductVariantsBulkInput!]!) {
-                          productVariantsBulkUpdate(productId: $productId, variants: $variants) {
-                            userErrors { field message }
-                          }
-                        }
-                        """
-                        d = await _graphql(mutation, variables={
-                            "productId": f"gid://shopify/Product/{item.product_id}",
-                            "variants": gql_variants,
-                        })
-                        ue = (d.get("productVariantsBulkUpdate") or {}).get("userErrors") or []
-                        if ue:
-                            return {"product_id": item.product_id, "ok": False, "error": json.dumps(ue)[:300]}
+                    inputs, problems = _variant_inputs(item.variants)
+                    if problems:
+                        return {"product_id": item.product_id, "ok": False, "written": False,
+                                "error": ("NOT WRITTEN: cannot write " + "; ".join(problems[:10])
+                                          + " (supported: price, compareAtPrice, sku, barcode, taxable, inventoryPolicy)")[:400]}
+                if product:
+                    try:
+                        await _request("PUT", f"products/{item.product_id}.json",
+                                       body={"product": {"id": item.product_id, **product}})
+                    except Exception as rest_err:
+                        if _is_rest_variant_limit(rest_err):
+                            return {"product_id": item.product_id, "ok": False, "written": False,
+                                    "error": (f"NOT WRITTEN: the product has more than {REST_VARIANT_LIMIT} variants and "
+                                              f"Shopify's REST product endpoint refuses it; not written: "
+                                              f"{', '.join(product)}" + ("; its variants were not sent either" if inputs else ""))}
+                        raise
+                if inputs:
+                    try:
+                        res = await _write_variants_verified(item.product_id, inputs)
+                    except VariantWriteError as e:
+                        pre = f"product fields ({', '.join(product)}) WERE written; variants: " if product else ""
+                        return {"product_id": item.product_id, "ok": False, "error": (pre + str(e))[:500]}
+                    return {"product_id": item.product_id, "ok": True, "variants": res}
                 return {"product_id": item.product_id, "ok": True}
             except Exception as e:
                 return {"product_id": item.product_id, "ok": False, "error": str(e)[:300]}
