@@ -68,6 +68,9 @@ class FakeStore:
         raise AssertionError(f"unexpected REST {method} {path}")
 
     async def graphql(self, query, variables=None, _retried=False):
+        if "query optionGuard" in query:
+            return {"product": {"variantsCount": {"count": len(self.variants)},
+                                "options": [{"id": "gid://shopify/ProductOption/1", "name": "Size", "position": 1}]}}
         if "query variantGuard" in query:
             if self.faults.get("guard_fails"):
                 raise RuntimeError("guard read timeout")
