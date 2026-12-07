@@ -857,11 +857,83 @@ async def _recheck_variants_before_put(pid: int, plan: Dict[str, Any]) -> Option
     return None
 
 
-async def _report_failed_put(pid: int, plan: Dict[str, Any], err: Exception) -> str:
-    """The REST PUT with a variants list errored (a timeout, a 5xx): it may have landed in full, in part or not at all.
-    Read the variants and say what is there; never "try again" blindly (a repeat after a delete that landed is not
-    the same call)."""
-    err_txt = (_error(err) if not isinstance(err, httpx.TimeoutException) else "the request timed out")[:200]
+# Shopify answered and refused the request: nothing of the PUT was written. Anything else (a timeout, a 5xx, a
+# dropped connection) may have landed.
+_REFUSED_STATUSES = {400, 401, 403, 404, 422, 429}
+
+
+def _shopify_refused(err: Exception) -> bool:
+    return isinstance(err, httpx.HTTPStatusError) and err.response.status_code in _REFUSED_STATUSES
+
+
+def _put_err_text(err: Exception) -> str:
+    return ("the request timed out" if isinstance(err, httpx.TimeoutException) else _error(err))[:200]
+
+
+# Product fields REST shows back and that can be compared to what was sent.
+_READBACK_PRODUCT_FIELDS = {"title", "body_html", "vendor", "product_type", "tags", "status", "handle"}
+
+
+def _same_value(key: str, sent: Any, got: Any) -> bool:
+    if key == "body_html":
+        return _html_equal(sent, got)
+    if key == "tags":
+        return {t.lower() for t in _tag_list(sent)} == {t.lower() for t in _tag_list(got)}
+    a = "" if sent is None else str(sent).strip()
+    b = "" if got is None else str(got).strip()
+    if a.lower() in ("true", "false") or b.lower() in ("true", "false"):
+        return a.lower() == b.lower()
+    try:
+        from decimal import Decimal
+        return Decimal(a) == Decimal(b)
+    except Exception:
+        return a == b
+
+
+async def _read_back_sent_fields(pid: int, body: Dict[str, Any]):
+    """Read the product (REST) and compare every field of the PUT body with what it shows.
+    Returns (as_sent, not_as_sent, not_read): field names. Raises when the read fails."""
+    data = await _request("GET", f"products/{pid}.json")
+    prod = data.get("product") or {}
+    as_sent: List[str] = []
+    not_as: List[str] = []
+    not_read: List[str] = []
+    for k, v in body.items():
+        if k == "variants":
+            continue
+        if k not in _READBACK_PRODUCT_FIELDS or k not in prod:
+            not_read.append(k)
+        elif _same_value(k, v, prod.get(k)):
+            as_sent.append(k)
+        else:
+            not_as.append(k)
+    shown = {int(v["id"]): v for v in prod.get("variants") or [] if str(v.get("id", "")).isdigit()}
+    for e in body.get("variants") or []:
+        raw = e.get("id")
+        if raw in (None, ""):
+            continue  # new variants: counted by the id check
+        vid = int(str(raw).strip())
+        got = shown.get(vid)
+        for k, v in e.items():
+            if k == "id":
+                continue
+            name = f"variant {vid} {k}"
+            if got is None or k not in got:
+                not_read.append(name)
+            elif _same_value(k, v, got.get(k)):
+                as_sent.append(name)
+            else:
+                not_as.append(name)
+    return as_sent, not_as, not_read
+
+
+async def _report_failed_put(pid: int, plan: Dict[str, Any], err: Exception,
+                             body: Optional[Dict[str, Any]] = None) -> str:
+    """The REST PUT with a variants list errored without Shopify refusing it (a timeout, a 5xx, a dropped connection):
+    it may have landed in full, in part or not at all. Read the variants and the sent fields and say what is there;
+    never "try again" blindly (a repeat after a delete that landed is not the same call), and never "written" for a
+    field that was not read back."""
+    err_txt = _put_err_text(err)
     try:
         after = [h["num"] for h in await _read_variant_ids(pid)]
     except Exception as e:
@@ -874,17 +946,30 @@ async def _report_failed_put(pid: int, plan: Dict[str, Any], err: Exception) -> 
                 f"the product still has the same {len(after)} variants, unchanged in number and ids. Whether other "
                 f"fields landed is not known: read the product before writing again.")
     bad = await _check_variant_list_after(pid, plan)
-    if bad is None:
-        what = []
-        if plan["delete"]:
-            what.append(f"deleted {', '.join(map(str, plan['delete'][:30]))}")
-        if plan["new"]:
-            what.append(f"created {plan['new']}")
-        landed = "; ".join(what) if what else "the variant ids are as sent (whether the field values landed is not known)"
-        return (f"Error: WRITTEN, BUT THE ANSWER WAS LOST: product {pid}: the write errored ({err_txt}), and the read "
-                f"afterwards shows the variant list as sent: {landed}. Read the product before writing again; do not "
-                f"repeat this call as is.")
-    return f"Error: {bad} The write itself errored ({err_txt}). Read the product before writing again."
+    if bad is not None:
+        return f"Error: {bad} The write itself errored ({err_txt}). Read the product before writing again."
+    what = []
+    if plan["delete"]:
+        what.append(f"deleted {', '.join(map(str, plan['delete'][:30]))}")
+    if plan["new"]:
+        what.append(f"created {plan['new']}")
+    ids_txt = ("the variant list is as sent (" + "; ".join(what) + ")") if what else "the variant ids are unchanged, as sent"
+    try:
+        as_sent, not_as, not_read = await _read_back_sent_fields(pid, body or {})
+    except Exception as e:
+        return (f"Error: UNKNOWN (fields not read back): product {pid}: the write errored ({err_txt}); {ids_txt}, but "
+                f"the fields sent could not be read back ({str(e)[:120]}). Read the product before writing again; do "
+                f"not repeat this call as is.")
+    if not_as:
+        return (f"Error: UNKNOWN: product {pid}: the write errored ({err_txt}); {ids_txt}, but read back these fields "
+                f"do not show what was sent: {', '.join(not_as[:20])}" + (f" (+{len(not_as) - 20} more)" if len(not_as) > 20 else "")
+                + (f"; {len(as_sent)} do" if as_sent else "") + ". Read the product before writing again.")
+    if not_read:
+        return (f"Error: UNKNOWN (fields not read back: {', '.join(not_read[:20])}): product {pid}: the write errored "
+                f"({err_txt}); {ids_txt}" + (f", and the {len(as_sent)} other fields read back as sent" if as_sent else "")
+                + ". Read the product before writing again; do not repeat this call as is.")
+    return (f"Error: WRITTEN, BUT THE ANSWER WAS LOST: product {pid}: the write errored ({err_txt}); read back "
+            f"afterwards, {ids_txt} and all {len(as_sent)} fields sent show what was sent. Do not repeat this call.")
 
 
 async def _options_replaced_report(pid: int, oplan: Dict[str, Any]):
@@ -901,6 +986,44 @@ async def _options_replaced_report(pid: int, oplan: Dict[str, Any]):
             "created": created,
             "note": (f"{len(removed)} variants were removed and {len(created)} created by the option replace (stock, "
                      f"order and feed links of the removed ones are gone)" if removed else "no variant was removed")}, None
+
+
+_OPTION_GUARD_QUERY = """
+query optionGuard($id: ID!) {
+  product(id: $id) {
+    variantsCount { count }
+    options { id name position }
+  }
+}
+"""
+
+
+async def _check_option_list(pid: int, options: List[Dict[str, Any]]) -> Optional[str]:
+    """An options list where every entry has an id (checked by _risky_options first): every id must be on this
+    product, and on a product REST writes (100 variants or fewer) the list must hold every option; a REST write with
+    a shorter list can drop the options left out and rebuild the variants. None when fine, else the reason."""
+    try:
+        d = await _graphql(_OPTION_GUARD_QUERY, variables={"id": f"gid://shopify/Product/{pid}"})
+        prod = d.get("product")
+        if not isinstance(prod, dict) or not isinstance(prod.get("options"), list):
+            raise RuntimeError("product or its options not found")
+        count = (prod.get("variantsCount") or {}).get("count")
+        have = {int(str(o["id"]).rsplit("/", 1)[-1]): o.get("name") for o in prod["options"]}
+    except Exception as e:
+        return f"its options could not be read to check the list against ({str(e)[:150]})"
+    sent = []
+    for o in options:
+        raw = str(o.get("id")).strip().rsplit("/", 1)[-1]
+        if not raw.isdigit() or int(raw) not in have:
+            return (f"option {o.get('id')} is not on this product (its options: "
+                    f"{', '.join(f'{n} ({i})' for i, n in have.items())})")
+        sent.append(int(raw))
+    left = [f"{n} ({i})" for i, n in have.items() if i not in sent]
+    if left and isinstance(count, int) and count <= REST_VARIANT_LIMIT:
+        return (f"the options list leaves out {', '.join(left)}; a product write with a shorter options list can drop "
+                f"the options left out and rebuild the variants. Send every option (id and name), or only if you "
+                f"really want to REPLACE the options: replace_options: true")
+    return None
 
 
 def _risky_options(options: List[Any]) -> List[str]:
@@ -1624,7 +1747,11 @@ async def shopify_update_product(params: UpdateProductInput) -> str:
                     f"create again every variant (stock, order and feed links lost). To rename an option send its id "
                     f"and the new name only; to rename a value send the variants (with ids) with the new option1-3. "
                     f"Only if you really want to REPLACE the options: replace_options: true.")
-        if risky:
+        if params.options and not params.replace_options:
+            why = await _check_option_list(params.product_id, params.options)
+            if why:
+                return f"Error: NOT WRITTEN: product {params.product_id}: nothing was written: {why}."
+        if params.replace_options:
             try:
                 oplan = {"before": [h["num"] for h in await _read_variant_ids(params.product_id)]}
             except Exception as e:
@@ -1854,12 +1981,18 @@ async def shopify_update_product(params: UpdateProductInput) -> str:
             data = await _request("PUT", f"products/{params.product_id}.json", body={"product": product})
         except Exception as rest_err:
             if not _is_rest_variant_limit(rest_err):
+                if (vplan is not None or oplan is not None) and _shopify_refused(rest_err):
+                    mf_note = ""
+                    if metafields_result and metafields_result.get("metafields_set"):
+                        mf_note = (f" The metafields in this call were already set "
+                                   f"({metafields_result['metafields_set']}).")
+                    return (f"Error: NOT WRITTEN: Shopify refused ({_put_err_text(rest_err)}): product "
+                            f"{params.product_id}: the product fields and variants were not written.{mf_note}")
                 if vplan is not None:
-                    return await _report_failed_put(params.product_id, vplan, rest_err)
+                    return await _report_failed_put(params.product_id, vplan, rest_err, product)
                 if oplan is not None:
                     rep_, err_ = await _options_replaced_report(params.product_id, oplan)
-                    err_txt = ("the request timed out" if isinstance(rest_err, httpx.TimeoutException)
-                               else _error(rest_err)[:200])
+                    err_txt = _put_err_text(rest_err)
                     if err_:
                         return f"{err_} The write itself errored ({err_txt})."
                     return (f"Error: THE WRITE ERRORED ({err_txt}); it may have landed. The variants read afterwards: "
