@@ -642,28 +642,39 @@ _VARIANT_GUARD_QUERY = """
 query variantGuard($id: ID!, $after: String) {
   product(id: $id) {
     variantsCount { count }
-    variants(first: 250, after: $after) {
+    options { name position }
+    variants(first: 100, after: $after) {
       pageInfo { hasNextPage endCursor }
-      nodes { id inventoryPolicy inventoryItem { tracked } }
+      nodes { id inventoryPolicy inventoryItem { tracked } selectedOptions { name value } }
     }
   }
 }
 """
 
 
+def _opt_key(v: Any) -> Optional[str]:
+    """An option value as compared: trimmed, case ignored; empty is None."""
+    v = str(v).strip().casefold() if v is not None else ""
+    return v or None
+
+
 async def _read_variant_ids(product_id: int) -> List[Dict[str, Any]]:
-    """Every variant of the product (id, inventory policy, tracked), paginated, checked against Shopify's own count.
-    Raises when the read is incomplete."""
+    """Every variant of the product (id, inventory policy, tracked, option values by position), paginated, checked
+    against Shopify's own count. Raises when the read is incomplete."""
     gid = f"gid://shopify/Product/{product_id}"
     nodes: List[Dict[str, Any]] = []
     after = None
     total = None
-    for _ in range(25):
+    pos_of: Dict[str, int] = {}
+    for _ in range(30):
         d = await _graphql(_VARIANT_GUARD_QUERY, variables={"id": gid, "after": after})
         prod = d.get("product")
         if not isinstance(prod, dict):
             raise RuntimeError(f"product {product_id} not found")
         total = (prod.get("variantsCount") or {}).get("count")
+        for o in prod.get("options") or []:
+            if o.get("name") is not None and isinstance(o.get("position"), int):
+                pos_of[str(o["name"])] = o["position"]
         conn = prod.get("variants") or {}
         nodes += list(conn.get("nodes") or [])
         page = conn.get("pageInfo") or {}
@@ -671,14 +682,20 @@ async def _read_variant_ids(product_id: int) -> List[Dict[str, Any]]:
             break
         after = page.get("endCursor")
     else:
-        raise RuntimeError("more than 25 variant pages")
+        raise RuntimeError("more than 30 variant pages")
     if not isinstance(total, int) or total != len(nodes):
         raise RuntimeError(f"read {len(nodes)} variants but Shopify counts {total}")
     out = []
     for n in nodes:
+        opts: List[Optional[str]] = [None, None, None]
+        for k, so in enumerate(n.get("selectedOptions") or []):
+            pos = pos_of.get(str(so.get("name")), k + 1)
+            if 1 <= pos <= 3:
+                opts[pos - 1] = _opt_key(so.get("value"))
         out.append({"num": int(str(n["id"]).rsplit("/", 1)[-1]),
                     "policy": str(n.get("inventoryPolicy") or "").lower() or None,
-                    "tracked": bool((n.get("inventoryItem") or {}).get("tracked"))})
+                    "tracked": bool((n.get("inventoryItem") or {}).get("tracked")),
+                    "opts": tuple(opts), "n_opts": len(pos_of) or len(n.get("selectedOptions") or [])})
     return out
 
 
@@ -718,6 +735,31 @@ async def _guard_variant_list(pid: int, variants: List[Dict[str, Any]], delete_m
         elif num not in have_set:
             problems.append(f"variant {num} is not on this product")
         sent.append(num)
+    # An entry without an id is CREATED as a new variant; when it has the options of a variant the product already
+    # has, the caller meant that variant (with delete_missing_variants it would be deleted and created again: stock,
+    # order and feed links lost). Refused, pointing at the variant.
+    n_opts = max([h.get("n_opts") or 0 for h in have] + [0])
+    by_opts: Dict[tuple, int] = {}
+    for h in have:
+        if any(h.get("opts") or ()):
+            by_opts.setdefault(tuple(h["opts"]), h["num"])
+    seen_new: Dict[tuple, int] = {}
+    for i in new_entries:
+        v = variants[i]
+        key = [_opt_key(v.get(f"option{k}")) for k in (1, 2, 3)]
+        if n_opts:
+            key = key[:n_opts] + [None] * (3 - n_opts)
+        key = tuple(key)
+        shown = " / ".join(str(v.get(f"option{k}")).strip() for k in (1, 2, 3) if _opt_key(v.get(f"option{k}")))
+        if not any(key):
+            problems.append(f"variants[{i}] has no id and no option values; to change a variant send its id")
+        elif key in by_opts:
+            problems.append(f"variants[{i}] ({shown}) is variant {by_opts[key]} - send its id (\"id\": {by_opts[key]}); "
+                            f"without an id it is created as a new variant")
+        elif key in seen_new:
+            problems.append(f"variants[{i}] ({shown}) has the same options as variants[{seen_new[key]}]")
+        else:
+            seen_new[key] = i
     missing = [n for n in have_ids if n not in set(sent)]
     big = len(have_ids) > REST_VARIANT_LIMIT
     if problems:
@@ -732,8 +774,9 @@ async def _guard_variant_list(pid: int, variants: List[Dict[str, Any]], delete_m
                    "product with shopify_get_product, which lists them all). Deleting is not possible here. To change "
                    "some variants only, use shopify_bulk_update_variants.")
         else:
-            how = (" To change some variants only, use shopify_bulk_update_variants. To delete the ones left out on "
-                   "purpose, send delete_missing_variants: true.")
+            how = (" Send the ids of these variants in the list too (with only the fields to change, or just the id), "
+                   "or use shopify_bulk_update_variants to change some variants only. Only if you really want to "
+                   "DELETE these variants: delete_missing_variants: true.")
         return f"{head}: {why}.{how}", None
     if big and new_entries:
         return (f"{head}: the product is over REST's limit of 100 variants; new variants cannot be added through "
@@ -757,7 +800,7 @@ async def _guard_variant_list(pid: int, variants: List[Dict[str, Any]], delete_m
                 e["inventory_policy"] = next(iter(policies))
         new_tracked = [out_variants[i].get("inventory_management") == "shopify" for i in new_entries]
     return None, {"big": big, "variants": out_variants, "keep": sent, "delete": missing if delete_missing else [],
-                  "new": len(new_entries), "new_tracked": new_tracked}
+                  "new": len(new_entries), "new_tracked": new_tracked, "before": have_ids}
 
 
 async def _check_variant_list_after(pid: int, plan: Dict[str, Any]) -> Optional[str]:
@@ -770,6 +813,7 @@ async def _check_variant_list_after(pid: int, plan: Dict[str, Any]) -> Optional[
         return (f"UNKNOWN: product {pid}: the PUT was accepted, but its variants could not be read back "
                 f"({str(e)[:150]}); check the product before writing again.")
     ids = [a["num"] for a in after]
+    before = set(plan.get("before") or plan["keep"])
     issues = []
     gone = [n for n in plan["keep"] if n not in ids]
     if gone:
@@ -777,7 +821,10 @@ async def _check_variant_list_after(pid: int, plan: Dict[str, Any]) -> Optional[
     still = [n for n in plan["delete"] if n in ids]
     if still:
         issues.append(f"variants {', '.join(map(str, still[:20]))} were to be deleted and are still there")
-    new = [a for a in after if a["num"] not in set(plan["keep"])]
+    vanished = [n for n in before if n not in set(plan["keep"]) and n not in set(plan["delete"]) and n not in ids]
+    if vanished:
+        issues.append(f"variants {', '.join(map(str, vanished[:20]))} were not in the call and are gone")
+    new = [a for a in after if a["num"] not in before]
     if len(new) != plan["new"]:
         issues.append(f"{len(new)} new variants, {plan['new']} sent")
     elif plan["new_tracked"] is not None and sorted(a["tracked"] for a in new) != sorted(plan["new_tracked"]):
@@ -786,6 +833,72 @@ async def _check_variant_list_after(pid: int, plan: Dict[str, Any]) -> Optional[
     if issues:
         return f"WRITTEN, BUT NOT AS SENT: product {pid}: {'; '.join(issues)}."
     return None
+
+
+async def _recheck_variants_before_put(pid: int, plan: Dict[str, Any]) -> Optional[str]:
+    """Right before the REST PUT: read the variant ids again. The list was checked against the first read; a variant
+    added since (by an app, an import, a person) is not in the list and the PUT would delete it. None when nothing
+    changed, else the reason not to send the PUT."""
+    try:
+        now = [h["num"] for h in await _read_variant_ids(pid)]
+    except Exception as e:
+        return f"its variants could not be read again right before the write ({str(e)[:150]})"
+    before = set(plan["before"])
+    added = [n for n in now if n not in before]
+    removed = [n for n in plan["before"] if n not in set(now)]
+    if added or removed:
+        parts = []
+        if added:
+            parts.append(f"added {', '.join(map(str, added[:20]))}")
+        if removed:
+            parts.append(f"removed {', '.join(map(str, removed[:20]))}")
+        return (f"its variants changed during this call ({'; '.join(parts)}); the list sent no longer covers them. "
+                f"Read the product again and send the complete list")
+    return None
+
+
+async def _report_failed_put(pid: int, plan: Dict[str, Any], err: Exception) -> str:
+    """The REST PUT with a variants list errored (a timeout, a 5xx): it may have landed in full, in part or not at all.
+    Read the variants and say what is there; never "try again" blindly (a repeat after a delete that landed is not
+    the same call)."""
+    err_txt = (_error(err) if not isinstance(err, httpx.TimeoutException) else "the request timed out")[:200]
+    try:
+        after = [h["num"] for h in await _read_variant_ids(pid)]
+    except Exception as e:
+        return (f"Error: UNKNOWN: product {pid}: the write errored ({err_txt}) and its variants could not be read "
+                f"afterwards ({str(e)[:150]}). It may have landed, in full or in part: read the product before "
+                f"writing again.")
+    before = list(plan.get("before") or plan["keep"])
+    if set(after) == set(before) and (plan["delete"] or plan["new"]):
+        return (f"Error: NOT WRITTEN (as far as the variants show): product {pid}: the write errored ({err_txt}); "
+                f"the product still has the same {len(after)} variants, unchanged in number and ids. Whether other "
+                f"fields landed is not known: read the product before writing again.")
+    bad = await _check_variant_list_after(pid, plan)
+    if bad is None:
+        what = []
+        if plan["delete"]:
+            what.append(f"deleted {', '.join(map(str, plan['delete'][:30]))}")
+        if plan["new"]:
+            what.append(f"created {plan['new']}")
+        landed = "; ".join(what) if what else "the variant ids are as sent (whether the field values landed is not known)"
+        return (f"Error: WRITTEN, BUT THE ANSWER WAS LOST: product {pid}: the write errored ({err_txt}), and the read "
+                f"afterwards shows the variant list as sent: {landed}. Read the product before writing again; do not "
+                f"repeat this call as is.")
+    return f"Error: {bad} The write itself errored ({err_txt}). Read the product before writing again."
+
+
+def _risky_options(options: List[Any]) -> List[str]:
+    """Option entries a REST product write would treat as a NEW option set (no id, or a values list): Shopify then
+    rebuilds the options and can delete and recreate every variant."""
+    out = []
+    for i, o in enumerate(options):
+        if not isinstance(o, dict):
+            out.append(f"options[{i}] is not an object")
+        elif not str(o.get("id") or "").strip():
+            out.append(f"options[{i}] has no id")
+        elif "values" in o:
+            out.append(f"options[{i}] carries a values list")
+    return out
 
 
 def _url_key(u: Any) -> Optional[str]:
@@ -1436,7 +1549,7 @@ class UpdateProductInput(BaseModel):
     tags:         Optional[str]  = Field(default=None)
     status:       Optional[str]  = Field(default=None, description="active, archived, or draft")
     variants:     Optional[List[Dict[str, Any]]] = Field(default=None, description="Variant objects with id, price, option1/option2/option3, etc.")
-    options:      Optional[List[Dict[str, Any]]] = Field(default=None, description="Product options with id and name (e.g. to rename 'Color' to 'Colour'). Include id of existing options to rename, or omit id to replace all.")
+    options:      Optional[List[Dict[str, Any]]] = Field(default=None, description="Product options with id and name (e.g. to rename 'Color' to 'Colour'). Entries without an id or with values are refused unless replace_options is true.")
     images:       Optional[List[Dict[str, Any]]] = Field(default=None, description="Image objects with src URL")
     handle:       Optional[str]  = Field(default=None, description="URL handle / slug for the product")
     published_at: Optional[str]  = Field(default=None, description="ISO 8601 publish date (e.g. '2026-04-21T09:00:00Z'). Combined with status='active', schedules future publication. Set to null to unpublish.")
@@ -1444,6 +1557,7 @@ class UpdateProductInput(BaseModel):
     metafields_global_description_tag: Optional[str] = Field(default=None, description="SEO meta description")
     delete_missing_variants: Optional[bool] = Field(default=None, description="With variants: the list is the product's COMPLETE variant list, and a variant left out is deleted. Without this flag such a list is refused (nothing written). Never on a product over 100 variants.")
     rename_whole_value: Optional[bool] = Field(default=None, description="On a product over 100 variants an option value is renamed on EVERY variant that has it. Without this flag, a rename where some of those variants are not in the call is refused.")
+    replace_options: Optional[bool] = Field(default=None, description="Allows an options list with entries without an id or with a values list. Shopify then REBUILDS the options and can delete and recreate every variant (stock, order and feed links lost). Without this flag such options are refused. To rename an option send its id and name only.")
     metafields: Optional[List[Dict[str, Any]]] = Field(default=None, description="Product metafields for Google Shopping. Each dict needs: namespace, key, value, type. Example: [{\"namespace\": \"shopify\", \"key\": \"target-gender\", \"value\": \"Female\", \"type\": \"string\"}, {\"namespace\": \"shopify\", \"key\": \"dress-occasion\", \"value\": \"Wedding\", \"type\": \"string\"}]. Common keys: age-group, color-pattern, dress-occasion, dress-style, fabric, neckline, skirt-dress-length-type, sleeve-length-type, target-gender, fit.")
 
 async def _get_online_store_publication_id() -> Optional[str]:
@@ -1483,6 +1597,23 @@ async def shopify_update_product(params: UpdateProductInput) -> str:
                 return refusal
         elif params.delete_missing_variants:
             return f"Error: NOT WRITTEN: product {params.product_id}: delete_missing_variants needs the variants list."
+        # options without an id or with a values list make Shopify rebuild the options, and with them the variants.
+        oplan = None
+        risky = _risky_options(params.options or [])
+        if params.replace_options and not params.options:
+            return f"Error: NOT WRITTEN: product {params.product_id}: replace_options needs the options list."
+        if risky and not params.replace_options:
+            return (f"Error: NOT WRITTEN: product {params.product_id}: nothing was written: {'; '.join(risky[:10])}. "
+                    f"A product write with such options makes Shopify rebuild the options, and it can delete and "
+                    f"create again every variant (stock, order and feed links lost). To rename an option send its id "
+                    f"and the new name only; to rename a value send the variants (with ids) with the new option1-3. "
+                    f"Only if you really want to REPLACE the options: replace_options: true.")
+        if risky:
+            try:
+                oplan = {"before": [h["num"] for h in await _read_variant_ids(params.product_id)]}
+            except Exception as e:
+                return (f"Error: NOT WRITTEN: product {params.product_id}: its variants could not be read before "
+                        f"replacing the options ({str(e)[:150]}); nothing was written.")
 
         # Detect scheduling intent: future published_at means "schedule" not "publish now"
         schedule_date = None
@@ -1694,10 +1825,21 @@ async def shopify_update_product(params: UpdateProductInput) -> str:
         if vplan is not None and vplan["big"]:
             # Over REST's limit: never a REST PUT with variants (REST shows 100, the rest would be at risk).
             return await _update_over_variant_limit(params, product, schedule_date, metafields_result)
+        if vplan is not None:
+            # The list was checked against the variants read at the start; metafields may have taken a while since.
+            changed = await _recheck_variants_before_put(params.product_id, vplan)
+            if changed:
+                mf_note = ""
+                if metafields_result and metafields_result.get("metafields_set"):
+                    mf_note = (f" The metafields in this call were already set ({metafields_result['metafields_set']}); "
+                               f"the product fields and variants were not.")
+                return f"Error: NOT WRITTEN: product {params.product_id}: {changed}.{mf_note}"
         try:
             data = await _request("PUT", f"products/{params.product_id}.json", body={"product": product})
         except Exception as rest_err:
             if not _is_rest_variant_limit(rest_err):
+                if vplan is not None:
+                    return await _report_failed_put(params.product_id, vplan, rest_err)
                 raise
             # Shopify's REST product endpoint refuses a product with more than 100 variants, and it refuses the WHOLE
             # PUT, so nothing of it was written. The only part this connector can write another way is the variant
@@ -1740,6 +1882,20 @@ async def shopify_update_product(params: UpdateProductInput) -> str:
         result = data.get("product", data)
         if metafields_result:
             result["_metafields"] = metafields_result
+        if oplan is not None:
+            try:
+                now = [h["num"] for h in await _read_variant_ids(params.product_id)]
+                removed = [n for n in oplan["before"] if n not in set(now)]
+                created = [n for n in now if n not in set(oplan["before"])]
+                result["_options_replaced"] = {
+                    "variants_before": len(oplan["before"]), "variants_after": len(now),
+                    "removed": removed, "created": created,
+                    "note": (f"{len(removed)} variants were removed and {len(created)} created by the option replace "
+                             f"(stock, order and feed links of the removed ones are gone)" if removed
+                             else "no variant was removed")}
+            except Exception as e:
+                return (f"Error: UNKNOWN: product {params.product_id}: the options were sent, but its variants could "
+                        f"not be read back ({str(e)[:150]}); check the product before writing again.")
         if vplan is not None:
             bad = await _check_variant_list_after(params.product_id, vplan)
             if bad:
