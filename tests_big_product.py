@@ -51,6 +51,10 @@ def media(j):
     return f"gid://shopify/MediaImage/{40000000000 + j}"
 
 
+def url(j):
+    return f"https://cdn.shopify.com/s/files/1/0994/files/shoe-{j}.jpg"
+
+
 class BigStore:
     """One product: len(colors) x 15 sizes variants, one image per colour. Faults are named in self.f."""
 
@@ -64,7 +68,12 @@ class BigStore:
             {"id": "gid://shopify/ProductOption/18079176786237", "name": "Size", "position": 2,
              "values": [{"id": f"gid://shopify/ProductOptionValue/{900 + k}", "name": s} for k, s in enumerate(SIZES)]},
         ]
-        self.media = [{"id": media(j), "image": {"id": f"gid://shopify/ProductImage/{img(j)}"}} for j in range(len(colors) + 3)]
+        # Each media IS one REST image ("rest"), with one file URL. What the API shows of that link is a fault switch:
+        #   media_image_source: a media's image id is an ImageSource id, not the REST image id
+        #   variant_no_image:   a variant shows no image id;  variant_no_media: a variant shows no media
+        #   rest_url_swap:      REST gives images 0 and 1 each other's file (two proofs disagree)
+        #   images_fail:        the REST images list cannot be read
+        self.media = [{"id": media(j), "rest": img(j), "url": url(j)} for j in range(len(colors) + 3)]
         self.variants = []
         for k, c in enumerate(colors):
             for z, s in enumerate(SIZES):
@@ -88,7 +97,24 @@ class BigStore:
                 "sku": v["sku"], "barcode": v["barcode"], "taxable": v["taxable"], "inventoryPolicy": v["inventoryPolicy"],
                 "inventoryQuantity": v["inventoryQuantity"], "position": v["position"], "product": {"id": PGID},
                 "selectedOptions": [{"name": self.options[k]["name"], "value": val} for k, val in enumerate(v["o"])],
-                "media": {"nodes": [{"id": v["mediaId"]}] if v["mediaId"] else []}}
+                "media": {"nodes": [{"id": v["mediaId"]}] if v["mediaId"] and not self.f.get("variant_no_media") else []},
+                "image": ({"id": f"gid://shopify/ProductImage/{self.rest_of(v['mediaId'])}"}
+                          if v["mediaId"] and not self.f.get("variant_no_image") else None)}
+
+    def rest_of(self, mid):
+        return next((m["rest"] for m in self.media if m["id"] == mid), None)
+
+    def media_node(self, m):
+        iid = (f"gid://shopify/ImageSource/{m['rest'] + 7}" if self.f.get("media_image_source")
+               else f"gid://shopify/ProductImage/{m['rest']}")
+        return {"id": m["id"], "image": {"id": iid, "url": m["url"] + "?v=1733"}}
+
+    def rest_images(self):
+        out = []
+        for j, m in enumerate(self.media):
+            src = self.media[1 - j]["url"] if (j in (0, 1) and self.f.get("rest_url_swap")) else m["url"]
+            out.append({"id": m["rest"], "product_id": PID, "src": src + "?v=1734", "position": j + 1})
+        return out
 
     def by_gid(self, g):
         return next((v for v in self.variants if v["id"] == g), None)
@@ -98,16 +124,21 @@ class BigStore:
         if method == "GET" and path == f"products/{PID}.json":
             if self.f.get("rest_fails"):
                 raise RuntimeError("REST down")
-            imgmap = {m["id"]: int(m["image"]["id"].rsplit("/", 1)[-1]) for m in self.media}
+            imgmap = {m["id"]: m["rest"] for m in self.media}
             vs = []
             for v in self.variants[:100]:
                 vs.append({"id": int(v["id"].rsplit("/", 1)[-1]), "product_id": PID, "title": " / ".join(v["o"]),
                            "price": self.f.get("rest_price", v["price"]), "sku": v["sku"],
                            "option1": v["o"][0], "option2": v["o"][1], "option3": None,
                            "image_id": imgmap.get(v["mediaId"]), "position": v["position"]})
-            return {"product": {"id": PID, "title": self.p["title"], "variants": vs,
+            return {"product": {"id": PID, "title": self.p["title"], "variants": vs, "images": self.rest_images(),
                                 "options": [{"id": int(o["id"].rsplit("/", 1)[-1]), "name": o["name"],
                                              "values": self.opt_names(k)} for k, o in enumerate(self.options)]}}
+        if method == "GET" and path == f"products/{PID}/images.json":
+            self.calls.append("REST images")
+            if self.f.get("images_fail"):
+                raise RuntimeError("REST images down")
+            return {"images": self.rest_images()}
         if method == "GET" and path == "products.json":
             r = await self.request("GET", f"products/{PID}.json")
             return {"products": [r["product"]]}
@@ -138,7 +169,7 @@ class BigStore:
                                 "options": [{"id": o["id"], "name": o["name"], "position": o["position"],
                                              "optionValues": copy.deepcopy(o["values"])} for o in self.options],
                                 "media": {"pageInfo": {"hasNextPage": False},
-                                          "nodes": [{"id": m["id"], "image": m["image"]} for m in self.media]},
+                                          "nodes": [self.media_node(m) for m in self.media]},
                                 "variants": vconn}}
         if "variantsCount" in query and "product(id" in query:
             return {"product": {"variantsCount": {"count": len(self.variants)}}}
@@ -199,6 +230,11 @@ class BigStore:
         raise AssertionError(f"unexpected GraphQL {query[:80]}")
 
 
+def writes(s):
+    """The calls that change something (reads of the images list left out)."""
+    return [c for c in s.calls if c != "REST images"]
+
+
 def install(s):
     server._request = s.request
     server._graphql = s.graphql
@@ -214,7 +250,7 @@ def upd(**kw):
 
 def harlow_variants(store, n=100, rename=None, image=True):
     """The plan's variant list: the first n variants, option1/option2 as now (or renamed), image_id as now."""
-    imgmap = {m["id"]: int(m["image"]["id"].rsplit("/", 1)[-1]) for m in store.media}
+    imgmap = {m["id"]: m["rest"] for m in store.media}
     out = []
     for v in store.variants[:n]:
         c = v["o"][0]
@@ -277,7 +313,7 @@ out = upd(title="Women's Lace Up Sneakers with Strap", body_html="<h3>New</h3>",
 res = ok_json(out)
 check("title/body/SEO: written via productUpdate and verified", res.get("verified") is True and s.p["title"] == "Women's Lace Up Sneakers with Strap"
       and s.p["descriptionHtml"] == "<h3>New</h3>" and s.p["seo"] == {"title": "SEO T", "description": "SEO D"}, out[:300])
-check("  ... calls: the refused REST PUT, one productUpdate, nothing else", s.calls == ["REST PUT", "productUpdate"], str(s.calls))
+check("  ... calls: the refused REST PUT, one productUpdate, nothing else", writes(s) == ["REST PUT", "productUpdate"], str(s.calls))
 
 # W2. productUpdate says ok but stores nothing: never success, nothing after it.
 s = BigStore(drop_product_update=True); install(s)
@@ -309,7 +345,7 @@ s = BigStore(); install(s); before = s.snap()
 vs = harlow_variants(s); vs[0]["option1"] = "Red"
 out = upd(title="New", variants=vs)
 check("one variant to an existing value: refused, nothing written", out.startswith("Error: NOT WRITTEN") and s.snap() == before
-      and s.calls == ["REST PUT"], out[:300])
+      and writes(s) == ["REST PUT"], out[:300])
 
 # W7. Two Khaki variants disagree (one Taupe, one Khaki): refused.
 s = BigStore(); install(s); before = s.snap()
@@ -348,7 +384,7 @@ out = upd(title="Women's Lace Up Sneakers with Strap", body_html="<h3>x</h3>",
 res = ok_json(out)
 check("push-35 shape: verified, title + rename written, only what changed sent", res.get("verified") is True
       and s.p["title"].startswith("Women's") and "Taupe" in s.opt_names(0)
-      and s.calls == ["REST PUT", "productUpdate", "productOptionUpdate"], out[:300] + " " + str(s.calls))
+      and writes(s) == ["REST PUT", "productUpdate", "productOptionUpdate"], out[:300] + " " + str(s.calls))
 
 # W13. status / handle / images still cannot be written on such a product: refused before anything.
 s = BigStore(); install(s); before = s.snap()
@@ -370,7 +406,7 @@ check("foreign variant: refused, nothing written", out.startswith("Error: NOT WR
 # W16. Nothing differs from what the product already has: no mutation at all, verified.
 s = BigStore(); install(s)
 out = upd(title=s.p["title"], variants=harlow_variants(s))
-check("nothing to change: no mutation, verified", ok_json(out).get("verified") is True and s.calls == ["REST PUT"], out[:300] + str(s.calls))
+check("nothing to change: no mutation, verified", ok_json(out).get("verified") is True and writes(s) == ["REST PUT"], out[:300] + str(s.calls))
 
 # W17. Option NAME rename: productOptionUpdate, read back.
 s = BigStore(); install(s)
@@ -394,6 +430,71 @@ vs = harlow_variants(s, rename={"Khaki": "Taupe"}, image=False)
 vs[0]["price"] = "59.95"
 out = upd(variants=vs)
 check("rename + price: both verified", ok_json(out).get("verified") is True and s.variants[0]["price"] == "59.95" and "Taupe" in s.opt_names(0), out[:300])
+
+print("the image map: built from proofs only (the live read of 7-12-2026 showed no image where REST has one)")
+
+
+def full_read(**faults):
+    s = BigStore(**faults); install(s)
+    return s, json.loads(run(server.shopify_get_product(server.GetProductInput(product_id=PID))))
+
+
+# I1. A media's image id is an ImageSource id, not the REST image id: the variant's own image id and the file URL
+#     still prove it; the full read passes the cross-check and a write by image_id maps to the right media.
+s, out = full_read(media_image_source=True)
+check("media image id is an ImageSource: full read cross-checked, 150 listed", out.get("_variants_truncated") is False
+      and len(out["variants"]) == 150 and out["variants"][-1].get("image_id") == img(9), json.dumps({k: v for k, v in out.items() if k.startswith("_")})[:300])
+s = BigStore(media_image_source=True); install(s)
+o2 = upd(variants=[{"id": vid(0), "image_id": img(10)}])
+check("  ... image_id -> mediaId through the URL proof, verified", ok_json(o2).get("verified") is True and s.variants[0]["mediaId"] == media(10), o2[:300])
+
+# I2. Variants show no image id (only media): the image comes from the proven media map.
+s, out = full_read(variant_no_image=True)
+check("variant shows no image id: image from the media map, cross-check passes", out.get("_variants_truncated") is False
+      and out["variants"][0].get("image_id") == img(0), json.dumps({k: v for k, v in out.items() if k.startswith("_")})[:300])
+
+# I3. Variants show no media (only an image id): the read is right; a write to the SAME image sends nothing.
+s, out = full_read(variant_no_media=True)
+check("variant shows no media: image from its own image id, cross-check passes", out.get("_variants_truncated") is False
+      and out["variants"][5].get("image_id") == img(0), json.dumps({k: v for k, v in out.items() if k.startswith("_")})[:300])
+s = BigStore(variant_no_media=True); install(s)
+o3 = upd(variants=[{"id": vid(0), "image_id": img(0)}])
+check("  ... same image again: no write, verified", ok_json(o3).get("verified") is True and writes(s) == ["REST PUT"], o3[:300] + str(s.calls))
+
+# I4. No image or media proof at all (ImageSource ids, no variant image, images list unreadable): the read is flagged,
+#     never handed over as complete, and the note says what GraphQL showed; a write by image_id is refused.
+s, out = full_read(media_image_source=True, variant_no_image=True, images_fail=True)
+check("no proof at all (images list given by get_product): still mapped by URL", out.get("_variants_truncated") is False, json.dumps({k: v for k, v in out.items() if k.startswith("_")})[:300])
+s = BigStore(media_image_source=True, variant_no_image=True, images_fail=True); install(s)
+before = s.snap()
+o4 = upd(title="New", variants=[{"id": vid(0), "image_id": img(10)}])
+check("  ... write planner without the images list: image_id refused, nothing written", o4.startswith("Error: NOT WRITTEN")
+      and "not an image of this product" in o4 and s.snap() == before and writes(s) == ["REST PUT"], o4[:300])
+
+
+class NoImagesStore(BigStore):
+    async def request(self, method, path, params=None, body=None, _retried=False):
+        r = await super().request(method, path, params, body, _retried)
+        if method == "GET" and path == f"products/{PID}.json":
+            r["product"]["images"] = []
+        return r
+
+
+s = NoImagesStore(media_image_source=True, variant_no_image=True); install(s)
+out = json.loads(run(server.shopify_get_product(server.GetProductInput(product_id=PID))))
+check("no proof at all: flagged, note says what GraphQL showed", out.get("_variants_truncated") is True
+      and "showed an image id on 0" in out.get("_variants_note", "") and "0 of 13 media mapped" in out.get("_variants_note", ""),
+      out.get("_variants_note", "")[:400])
+
+# I5. Two proofs disagree (REST says image 0 is the file of image 1): those ids leave the map; a write that needs
+#     them is refused; the read still checks every variant against REST.
+s = BigStore(rest_url_swap=True); install(s)
+before = s.snap()
+o5 = upd(variants=[{"id": vid(20), "image_id": img(0)}])
+check("conflicting proofs: image_id of the conflict refused, nothing written", o5.startswith("Error: NOT WRITTEN")
+      and s.snap() == before, o5[:300])
+o6 = upd(variants=[{"id": vid(0), "image_id": img(5)}])
+check("  ... an image outside the conflict still writes and verifies", ok_json(o6).get("verified") is True and s.variants[0]["mediaId"] == media(5), o6[:300])
 
 print()
 print(f"{len(fouten)} failures" if fouten else "all probes passed")
