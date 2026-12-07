@@ -465,7 +465,7 @@ mutation productVariantsBulkUpdate($productId: ID!, $variants: [ProductVariantsB
 _VARIANT_READ_QUERY = """
 query variantsReadBack($ids: [ID!]!) {
   nodes(ids: $ids) {
-    ... on ProductVariant { id price compareAtPrice sku barcode taxable inventoryPolicy product { id } }
+    ... on ProductVariant { id price compareAtPrice sku barcode taxable inventoryPolicy product { id } media(first: 1) { nodes { id } } }
   }
 }
 """
@@ -561,6 +561,9 @@ def _variant_differences(want: Dict[str, Any], got: Optional[Dict[str, Any]], pr
             ok = str(val or "").upper() == str(have or "").upper()
         elif key in ("sku", "barcode"):
             ok = (val or "") == (have or "")
+        elif key == "mediaId":
+            have = next(iter(((got.get("media") or {}).get("nodes") or [])), {}).get("id")
+            ok = val == have
         else:
             ok = val == have
         if not ok:
@@ -681,6 +684,454 @@ async def _write_variants_verified(product_id: int, inputs: List[Dict[str, Any]]
     return out
 
 
+# ---------------------------------------------------------------------------
+# PRODUCTS WITH MORE THAN 100 VARIANTS: full reads and product-level writes through GraphQL (7-12-2026, round 4).
+# Push 35 on a 150-variant product: every REST read showed 100 variants, so a plan built from it covered 100 of 150,
+# and the connector refused the whole push. Reads now give all variants (paginated, cross-checked against REST);
+# writes check the whole call against a full read first, then write what differs in three steps, each read back.
+# ---------------------------------------------------------------------------
+
+_BIG_VARIANT_FIELDS = """
+  id title price compareAtPrice sku barcode taxable inventoryPolicy inventoryQuantity position
+  product { id } selectedOptions { name value } media(first: 1) { nodes { id } }
+"""
+
+_PRODUCT_FULL_QUERY = """
+query productFull($id: ID!) {
+  product(id: $id) {
+    id title descriptionHtml vendor productType tags
+    seo { title description }
+    variantsCount { count }
+    options { id name position optionValues { id name } }
+    media(first: 250) { pageInfo { hasNextPage } nodes { id ... on MediaImage { image { id } } } }
+    variants(first: 250) { pageInfo { hasNextPage endCursor } nodes { %s } }
+  }
+}
+""" % _BIG_VARIANT_FIELDS
+
+_VARIANTS_PAGE_QUERY = """
+query productVariantsPage($id: ID!, $after: String) {
+  product(id: $id) {
+    variants(first: 250, after: $after) { pageInfo { hasNextPage endCursor } nodes { %s } }
+  }
+}
+""" % _BIG_VARIANT_FIELDS
+
+_PRODUCT_UPDATE_MUTATION = """
+mutation productUpdate($product: ProductUpdateInput!) {
+  productUpdate(product: $product) { product { id } userErrors { field message } }
+}
+"""
+
+_OPTION_UPDATE_MUTATION = """
+mutation productOptionUpdate($productId: ID!, $option: OptionUpdateInput!, $optionValuesToUpdate: [OptionValueUpdateInput!]) {
+  productOptionUpdate(productId: $productId, option: $option, optionValuesToUpdate: $optionValuesToUpdate,
+                      variantStrategy: LEAVE_AS_IS) {
+    product { id }
+    userErrors { field message }
+  }
+}
+"""
+
+
+async def _read_full_product(product_id: int) -> Dict[str, Any]:
+    """Every variant of a product (paginated), its options, its fields and its image <-> media map. Raises when the
+    read is incomplete: fewer variants than Shopify counts, more than 250 media, a missing product."""
+    gid = f"gid://shopify/Product/{product_id}"
+    d = await _graphql(_PRODUCT_FULL_QUERY, variables={"id": gid})
+    p = d.get("product")
+    if not isinstance(p, dict):
+        raise RuntimeError(f"product {product_id} not found")
+    media = p.get("media") or {}
+    if (media.get("pageInfo") or {}).get("hasNextPage"):
+        raise RuntimeError("the product has more than 250 media; their image ids cannot all be mapped")
+    conn = p.get("variants") or {}
+    nodes = list(conn.get("nodes") or [])
+    page = conn.get("pageInfo") or {}
+    pages = 0
+    while page.get("hasNextPage"):
+        pages += 1
+        if pages > 20:
+            raise RuntimeError("more than 20 variant pages")
+        d2 = await _graphql(_VARIANTS_PAGE_QUERY, variables={"id": gid, "after": page.get("endCursor")})
+        c2 = ((d2.get("product") or {}).get("variants")) or {}
+        nodes += list(c2.get("nodes") or [])
+        page = c2.get("pageInfo") or {}
+    total = (p.get("variantsCount") or {}).get("count")
+    if not isinstance(total, int) or total != len(nodes):
+        raise RuntimeError(f"read {len(nodes)} variants but Shopify counts {total}")
+    media_to_image: Dict[str, int] = {}
+    image_to_media: Dict[int, str] = {}
+    for m in media.get("nodes") or []:
+        iid = str(((m or {}).get("image") or {}).get("id") or "")
+        if m.get("id") and iid.startswith("gid://shopify/ProductImage/"):
+            n = int(iid.rsplit("/", 1)[-1])
+            media_to_image[m["id"]] = n
+            image_to_media[n] = m["id"]
+    options = sorted(p.get("options") or [], key=lambda o: o.get("position") or 0)
+    names = [o.get("name") for o in options]
+    variants = []
+    for v in nodes:
+        sel = {x.get("name"): x.get("value") for x in v.get("selectedOptions") or []}
+        mids = [m.get("id") for m in ((v.get("media") or {}).get("nodes") or []) if m.get("id")]
+        variants.append({**v, "_num": int(str(v["id"]).rsplit("/", 1)[-1]), "_opts": [sel.get(n) for n in names],
+                         "_media": mids[0] if mids else None})
+    return {"gid": gid, "p": p, "options": options, "variants": variants,
+            "media_to_image": media_to_image, "image_to_media": image_to_media}
+
+
+def _rest_variant(product_id: int, v: Dict[str, Any], full: Dict[str, Any]) -> Dict[str, Any]:
+    """A GraphQL variant in REST's shape (the fields both APIs have)."""
+    o = list(v.get("_opts") or []) + [None, None, None]
+    pol = v.get("inventoryPolicy")
+    return {"id": v["_num"], "product_id": product_id, "title": v.get("title"), "price": v.get("price"),
+            "compare_at_price": v.get("compareAtPrice"), "sku": v.get("sku"), "barcode": v.get("barcode"),
+            "taxable": v.get("taxable"), "inventory_policy": str(pol).lower() if pol else None,
+            "inventory_quantity": v.get("inventoryQuantity"), "position": v.get("position"),
+            "option1": o[0], "option2": o[1], "option3": o[2],
+            "image_id": full["media_to_image"].get(v["_media"]) if v.get("_media") else None,
+            "admin_graphql_api_id": v.get("id")}
+
+
+def _cross_check_rest(rest_variants: List[Dict[str, Any]], full: Dict[str, Any]) -> List[str]:
+    """Where REST's variants and the GraphQL read differ (id, price, sku, option values, image). Empty: they agree,
+    which also proves the image <-> media map on this product."""
+    by_id = {v["_num"]: v for v in full["variants"]}
+    out = []
+    for r in rest_variants:
+        g = by_id.get(r.get("id"))
+        if g is None:
+            out.append(f"variant {r.get('id')} is not in the GraphQL read")
+            continue
+        mine = _rest_variant(0, g, full)
+        if not _money_equal(r.get("price"), mine["price"]):
+            out.append(f"variant {r.get('id')} price {r.get('price')} vs {mine['price']}")
+        if (r.get("sku") or "") != (mine["sku"] or ""):
+            out.append(f"variant {r.get('id')} sku")
+        for k in ("option1", "option2", "option3"):
+            if (r.get(k) or None) != (mine[k] or None):
+                out.append(f"variant {r.get('id')} {k} {r.get(k)!r} vs {mine[k]!r}")
+        if (r.get("image_id") or None) != (mine["image_id"] or None):
+            out.append(f"variant {r.get('id')} image_id {r.get('image_id')} vs {mine['image_id']}")
+    return out
+
+
+async def _flag_cut_variant_lists(products: List[Dict[str, Any]]) -> None:
+    """A list read (REST) shows at most 100 variants per product: flag each product that has more."""
+    big = [p for p in products if isinstance(p, dict) and p.get("id") and isinstance(p.get("variants"), list)
+           and len(p["variants"]) >= REST_VARIANT_LIMIT]
+    if not big:
+        return
+    counts: Dict[str, Any] = {}
+    try:
+        d = await _graphql(
+            "query productsVariantsCount($ids: [ID!]!) { nodes(ids: $ids) { id ... on Product { variantsCount { count } } } }",
+            variables={"ids": [f"gid://shopify/Product/{p['id']}" for p in big]})
+        for n in d.get("nodes") or []:
+            if isinstance(n, dict) and n.get("id"):
+                counts[n["id"]] = (n.get("variantsCount") or {}).get("count")
+    except Exception as e:
+        logger.warning(f"variant counts for a product list could not be read: {e}")
+    for p in big:
+        c = counts.get(f"gid://shopify/Product/{p['id']}")
+        if not isinstance(c, int):
+            p["_variants_truncated"] = "unknown"
+            p["_variants_note"] = (f"REST lists at most {REST_VARIANT_LIMIT} variants and the total could not be read: "
+                                   "use shopify_get_product for all of them.")
+        elif c > len(p["variants"]):
+            p["_variants_truncated"] = True
+            p["_variants_total"] = c
+            p["_variants_note"] = (f"Only {len(p['variants'])} of {c} variants are listed (REST limit): use "
+                                   "shopify_get_product for all of them.")
+
+
+def _html_equal(a: Any, b: Any) -> bool:
+    import re as _re
+    norm = lambda x: _re.sub(r"\s+", " ", _re.sub(r">\s+<", "><", str(x or ""))).strip()
+    return norm(a) == norm(b)
+
+
+# REST field -> productUpdate field
+_BIG_PRODUCT_FIELDS = {"title": "title", "body_html": "descriptionHtml", "vendor": "vendor", "product_type": "productType"}
+_BIG_SEO_FIELDS = {"metafields_global_title_tag": "title", "metafields_global_description_tag": "description"}
+_BIG_WRITABLE = set(_BIG_PRODUCT_FIELDS) | set(_BIG_SEO_FIELDS) | {"tags", "options", "variants"}
+
+
+def _tag_list(tags: Any) -> List[str]:
+    if isinstance(tags, list):
+        return [str(t).strip() for t in tags if str(t).strip()]
+    return [t.strip() for t in str(tags or "").split(",") if t.strip()]
+
+
+def _product_field_diffs(want: Dict[str, Any], p: Dict[str, Any]) -> List[str]:
+    """Which productUpdate fields of `want` the product `p` does not show."""
+    out = []
+    for k, val in want.items():
+        if k == "descriptionHtml":
+            ok = _html_equal(val, p.get(k))
+        elif k == "tags":
+            ok = sorted(val) == sorted(_tag_list(p.get("tags")))
+        elif k == "seo":
+            have = p.get("seo") or {}
+            ok = all((val.get(x) or "") == (have.get(x) or "") for x in val)
+        else:
+            ok = (val or "") == (p.get(k) or "")
+        if not ok:
+            out.append(k)
+    return out
+
+
+async def _write_big_product(pid: int, fields: Dict[str, Any], schedule: bool, mf_note: str = "") -> str:
+    """Write a product REST will not write (more than REST_VARIANT_LIMIT variants) through GraphQL.
+
+    Everything in the call is checked against a full read first; what cannot be written refuses the whole call.
+    Then, only what differs: (1) productUpdate (title, body, vendor, type, tags, SEO), (2) productOptionUpdate
+    (option names, value renames), (3) productVariantsBulkUpdate (variant fields, image links as mediaId). Each step
+    is read back before the next; a failed step stops the run and the answer says, from the read-backs, what landed."""
+    lim = f"product {pid} has more than {REST_VARIANT_LIMIT} variants (Shopify's REST product endpoint refuses it)"
+    bad = [k for k in fields if k not in _BIG_WRITABLE]
+    if schedule:
+        bad = [k for k in bad if k != "status"] + ["status + scheduled publish (published_at)"]
+    if bad:
+        return (f"Error: NOT WRITTEN: {lim}, and this connector cannot write {', '.join(bad)} on such a product. "
+                f"Nothing was written. Title, body, vendor, type, tags, SEO, option names, option value renames, "
+                f"variant fields and image links can be: send them without the rest.{mf_note}")
+    try:
+        full = await _read_full_product(pid)
+    except Exception as e:
+        return (f"Error: NOT WRITTEN: {lim}; the product could not be read to plan the write ({str(e)[:200]}). "
+                f"Nothing was written.{mf_note}")
+    p, options, gid = full["p"], full["options"], full["gid"]
+    by_num = {v["_num"]: v for v in full["variants"]}
+    refuse: List[str] = []
+
+    # (1) product fields that differ
+    pf: Dict[str, Any] = {}
+    for k, g in _BIG_PRODUCT_FIELDS.items():
+        if k in fields and fields[k] is not None:
+            pf[g] = fields[k]
+    if "tags" in fields and fields["tags"] is not None:
+        pf["tags"] = _tag_list(fields["tags"])
+    seo_want = {g: fields[k] for k, g in _BIG_SEO_FIELDS.items() if k in fields and fields[k] is not None}
+    if seo_want:
+        have = p.get("seo") or {}
+        pf["seo"] = {"title": seo_want.get("title", have.get("title")),
+                     "description": seo_want.get("description", have.get("description"))}
+    pf = {k: v for k, v in pf.items() if k in _product_field_diffs({k: v}, p)}
+
+    # (2a) option name renames
+    opt_by_num = {int(str(o["id"]).rsplit("/", 1)[-1]): o for o in options}
+    name_changes: Dict[str, str] = {}
+    for i, o in enumerate(fields.get("options") or []):
+        if not isinstance(o, dict) or not str(o.get("id", "")).isdigit() or not o.get("name"):
+            refuse.append(f"options[{i}] needs an existing option id and a name (options cannot be replaced on such a product)")
+            continue
+        extra = [k for k in o if k not in ("id", "name", "position")]
+        if extra:
+            refuse.append(f"options[{i}] {', '.join(extra)} (rename option values through the variants' option1-3)")
+            continue
+        cur = opt_by_num.get(int(o["id"]))
+        if cur is None:
+            refuse.append(f"option {o['id']} is not on this product")
+        elif o["name"] != cur["name"]:
+            if any(x["name"] == o["name"] for x in options if x is not cur):
+                refuse.append(f"option name {o['name']!r} is already another option's")
+            else:
+                name_changes[cur["id"]] = o["name"]
+
+    # (2b) option value renames and (3) variant fields, from the variants
+    targets: List[Dict[str, set]] = [dict() for _ in options]
+    listed: List[Dict[str, int]] = [dict() for _ in options]
+    var_entries: List[Dict[str, Any]] = []
+    seen: set = set()
+    for i, v in enumerate(fields.get("variants") or []):
+        if not isinstance(v, dict) or not str(v.get("id", "")).strip().isdigit():
+            refuse.append(f"variants[{i}] has no numeric id")
+            continue
+        num = int(str(v["id"]).strip())
+        if num in seen:
+            refuse.append(f"variant {num} is listed twice")
+            continue
+        seen.add(num)
+        cur = by_num.get(num)
+        if cur is None:
+            refuse.append(f"variant {num} is not on this product")
+            continue
+        basic = {k: val for k, val in v.items() if k in _VARIANT_KEY_TO_GQL}
+        other = [k for k in v if k != "id" and k not in _VARIANT_KEY_TO_GQL]
+        entry: Dict[str, Any] = {"id": cur["id"]}
+        if basic:
+            ins, probs = _variant_inputs([{"id": num, **basic}], zero_compare_clears=True)
+            refuse.extend(probs)
+            if ins and _variant_differences(ins[0], {**cur, "product": {"id": gid}}, gid):
+                entry.update({k: val for k, val in ins[0].items() if k != "id"})
+        for k in other:
+            if k in ("option1", "option2", "option3"):
+                pos = int(k[-1]) - 1
+                if pos >= len(options):
+                    refuse.append(f"variant {num} {k}: the product has no option {pos + 1}")
+                    continue
+                old, new = cur["_opts"][pos], v[k]
+                if not isinstance(new, str) or not new.strip():
+                    refuse.append(f"variant {num} {k} is empty")
+                    continue
+                targets[pos].setdefault(old, set()).add(new)
+                listed[pos][old] = listed[pos].get(old, 0) + 1
+            elif k == "image_id":
+                want = v[k]
+                if want is None:
+                    if cur["_media"]:
+                        refuse.append(f"variant {num} image_id null (unlinking an image cannot be written on such a product)")
+                    continue
+                if not str(want).isdigit() or int(want) not in full["image_to_media"]:
+                    refuse.append(f"variant {num} image_id {want} is not an image of this product")
+                    continue
+                mid = full["image_to_media"][int(want)]
+                if mid != cur["_media"]:
+                    entry["mediaId"] = mid
+            else:
+                refuse.append(f"variant {num} {k}")
+        if len(entry) > 1:
+            var_entries.append(entry)
+
+    value_renames: List[Dict[str, Any]] = []
+    for pos, tmap in enumerate(targets):
+        values = [x["name"] for x in options[pos].get("optionValues") or []]
+        into: Dict[str, str] = {}
+        for old, news in tmap.items():
+            if len(news) > 1:
+                refuse.append(f"the listed variants with {options[pos]['name']} {old!r} ask for different values "
+                              f"({', '.join(sorted(news))}): only a rename of the whole value can be written")
+                continue
+            new = next(iter(news))
+            if new == old:
+                continue
+            if new in values:
+                refuse.append(f"{options[pos]['name']} {old!r} -> {new!r}: {new!r} is already a value, this would "
+                              f"merge two values")
+                continue
+            if new in into:
+                refuse.append(f"{options[pos]['name']} {into[new]!r} and {old!r} -> {new!r}: two values into one")
+                continue
+            into[new] = old
+            vid_ = next((x["id"] for x in options[pos].get("optionValues") or [] if x["name"] == old), None)
+            if vid_ is None:
+                refuse.append(f"{options[pos]['name']} value {old!r} not found")
+                continue
+            n_all = sum(1 for x in full["variants"] if x["_opts"][pos] == old)
+            value_renames.append({"pos": pos, "option": options[pos], "old": old, "new": new, "value_id": vid_,
+                                  "count": n_all, "unlisted": n_all - listed[pos].get(old, 0)})
+
+    if refuse:
+        shown = refuse[:15]
+        more = f" (+{len(refuse) - 15} more)" if len(refuse) > 15 else ""
+        return (f"Error: NOT WRITTEN: {lim}; nothing was written, because this call holds what cannot be written: "
+                f"{'; '.join(shown)}{more}.{mf_note}")
+
+    opt_steps: Dict[str, Dict[str, Any]] = {}
+    for oid, name in name_changes.items():
+        opt_steps.setdefault(oid, {"name": None, "values": []})["name"] = name
+    for r in value_renames:
+        opt_steps.setdefault(r["option"]["id"], {"name": None, "values": []})["values"].append(r)
+
+    done: List[str] = []
+    base = {"product_id": pid, "_fallback": f"GraphQL: the product has {len(full['variants'])} variants, more than "
+                                            f"REST's {REST_VARIANT_LIMIT}"}
+    if not pf and not opt_steps and not var_entries:
+        return _fmt({**base, "changed": [], "verified": True,
+                     "_note": "Everything in this call already had these values (read); nothing was sent."})
+
+    def fail(step: str, landed: Optional[bool], why: str, left: List[str]) -> str:
+        if landed is None:
+            head = "UNKNOWN"
+        else:
+            head = "PARTIALLY WRITTEN" if done else "NOT WRITTEN"
+        before = f"written and read back: {'; '.join(done)}. " if done else ""
+        after = f" Not sent: {', '.join(left)}." if left else ""
+        return f"Error: {head}: product {pid}: {before}{step}: {why}.{after}{mf_note}"
+
+    out: Dict[str, Any] = dict(base)
+    # (1) productUpdate
+    if pf:
+        left = (["option changes"] if opt_steps else []) + (["variant fields"] if var_entries else [])
+        err = None
+        try:
+            d = await _graphql(_PRODUCT_UPDATE_MUTATION, variables={"product": {"id": gid, **pf}})
+            ue = (d.get("productUpdate") or {}).get("userErrors")
+            if ue:
+                err = f"Shopify refused it: {json.dumps(ue)[:300]}"
+        except Exception as e:
+            err = str(e)[:300]
+        try:
+            full = await _read_full_product(pid)
+        except Exception as e:
+            return fail(f"product fields ({', '.join(pf)})", None, f"{err or 'sent'}; the read-back failed ({str(e)[:150]})", left)
+        diffs = _product_field_diffs(pf, full["p"])
+        if diffs:
+            return fail(f"product fields ({', '.join(pf)})", False,
+                        f"{err + '; ' if err else ''}the read-back shows {', '.join(diffs)} unchanged", left)
+        done.append(f"product fields ({', '.join(pf)})")
+        out["product_fields"] = list(pf)
+    # (2) productOptionUpdate, one option at a time
+    for n, (oid, step) in enumerate(opt_steps.items()):
+        label = f"option {step['values'][0]['option']['name'] if step['values'] else oid}: " + ", ".join(
+            ([f"name -> {step['name']!r}"] if step["name"] else [])
+            + [f"{r['old']!r} -> {r['new']!r}" for r in step["values"]])
+        left = (["the next option changes"] if n + 1 < len(opt_steps) else []) + (["variant fields"] if var_entries else [])
+        option_in: Dict[str, Any] = {"id": oid}
+        if step["name"]:
+            option_in["name"] = step["name"]
+        variables = {"productId": gid, "option": option_in,
+                     "optionValuesToUpdate": [{"id": r["value_id"], "name": r["new"]} for r in step["values"]]}
+        err = None
+        try:
+            d = await _graphql(_OPTION_UPDATE_MUTATION, variables=variables)
+            ue = (d.get("productOptionUpdate") or {}).get("userErrors")
+            if ue:
+                err = f"Shopify refused it: {json.dumps(ue)[:300]}"
+        except Exception as e:
+            err = str(e)[:300]
+        try:
+            after = await _read_full_product(pid)
+        except Exception as e:
+            return fail(label, None, f"{err or 'sent'}; the read-back failed ({str(e)[:150]})", left)
+        o2 = next((x for x in after["options"] if x["id"] == oid), None)
+        missing = []
+        if o2 is None:
+            missing.append("the option is gone")
+        else:
+            if step["name"] and o2["name"] != step["name"]:
+                missing.append(f"name is {o2['name']!r}")
+            names = [x["name"] for x in o2.get("optionValues") or []]
+            pos = after["options"].index(o2)
+            for r in step["values"]:
+                n_new = sum(1 for x in after["variants"] if x["_opts"][pos] == r["new"])
+                if r["old"] in names or r["new"] not in names or n_new != r["count"]:
+                    missing.append(f"{r['old']!r} -> {r['new']!r} shows on {n_new} of {r['count']} variants")
+        if missing:
+            return fail(label, False, f"{err + '; ' if err else ''}the read-back shows {'; '.join(missing)}", left)
+        done.append(label)
+        full = after
+        if step["name"]:
+            out.setdefault("option_names", []).append(f"{oid}: -> {step['name']!r}")
+        for r in step["values"]:
+            note = f" ({r['unlisted']} of them were not in this call: a value is renamed on every variant that has it)" if r["unlisted"] else ""
+            out.setdefault("option_values", []).append(
+                f"{r['option']['name']}: {r['old']!r} -> {r['new']!r} on {r['count']} variants{note}")
+    # (3) variant fields and image links
+    if var_entries:
+        try:
+            res = await _write_variants_verified(pid, var_entries)
+        except VariantWriteError as e:
+            if not done:
+                return f"Error: {e}{mf_note}"
+            return f"Error: PARTIALLY WRITTEN: product {pid}: written and read back: {'; '.join(done)}. Variants: {e}{mf_note}"
+        out["variants"] = res
+        out["images_linked"] = sum(1 for e in var_entries if "mediaId" in e)
+    out["verified"] = True
+    return _fmt(out)
+
+
 def _is_rest_variant_limit(err: Exception) -> bool:
     """Shopify's REST refusal for a product with more than 100 variants."""
     body = str(err)
@@ -721,6 +1172,7 @@ async def shopify_list_products(params: ListProductsInput) -> str:
                 p[field] = val
         data     = await _request("GET", "products.json", params=p)
         products = data.get("products", [])
+        await _flag_cut_variant_lists(products)
         return _fmt({"count": len(products), "products": products})
     except Exception as e:
         return _error(e)
@@ -736,11 +1188,12 @@ class GetProductInput(BaseModel):
     annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
 )
 async def shopify_get_product(params: GetProductInput) -> str:
-    """Retrieve a single product by ID, with its variants (REST: at most 100) and images.
+    """Retrieve a single product by ID, with ALL its variants and its images.
 
-    When the variant list is cut off at 100, the answer says so: `_variants_truncated` (true, or "unknown" when the
-    total could not be read) and `_variants_total`. A product with more than 100 variants cannot be written through
-    REST: use shopify_bulk_update_variants for its variants."""
+    REST lists at most 100 variants. When a product has more, they are all read through GraphQL (paginated) and the
+    first 100 are cross-checked against REST's: `_variants_total`, `_variants_truncated: false`, `_variants_source`.
+    When that cannot be done, the REST 100 come back flagged `_variants_truncated` (true, or "unknown" when the total
+    could not be read): never plan a write from such a list."""
     try:
         data = await _request("GET", f"products/{params.product_id}.json")
         prod = data.get("product", data)
@@ -761,12 +1214,28 @@ async def shopify_get_product(params: GetProductInput) -> str:
                     f"REST lists at most {REST_VARIANT_LIMIT} variants and the total could not be read: this list may be "
                     "incomplete. Do not plan a write from it.")
             elif total > len(variants):
-                prod["_variants_truncated"] = True
-                prod["_variants_total"] = total
-                prod["_variants_note"] = (
-                    f"Only the first {len(variants)} of {total} variants are listed (REST limit). Shopify's REST product "
-                    "endpoint cannot write this product: shopify_update_product then writes only variant price, compare-at, "
-                    "SKU, barcode, taxable and inventory policy (sent alone), or use shopify_bulk_update_variants.")
+                why = None
+                try:
+                    full = await _read_full_product(params.product_id)
+                    bad = _cross_check_rest(variants, full)
+                    if bad:
+                        why = f"the cross-check against REST failed ({'; '.join(bad[:5])})"
+                except Exception as e:
+                    why = f"the full read through GraphQL failed ({str(e)[:200]})"
+                if why is None:
+                    prod["variants"] = [_rest_variant(params.product_id, v, full) for v in full["variants"]]
+                    prod["_variants_truncated"] = False
+                    prod["_variants_total"] = len(full["variants"])
+                    prod["_variants_source"] = (f"GraphQL: all {len(full['variants'])} variants (REST lists at most "
+                                                f"{REST_VARIANT_LIMIT}); REST's first {len(variants)} cross-checked")
+                    prod["_variants_note"] = ("Read through GraphQL: weight, grams, fulfillment_service, created_at and "
+                                              "updated_at of the variants are not included.")
+                else:
+                    prod["_variants_truncated"] = True
+                    prod["_variants_total"] = total
+                    prod["_variants_note"] = (
+                        f"Only the first {len(variants)} of {total} variants are listed: {why}. Do not plan a write "
+                        f"from this list.")
             else:
                 prod["_variants_total"] = total
         return _fmt(prod)
@@ -1107,42 +1576,44 @@ async def _update_over_variant_limit(params: "UpdateProductInput", product: Dict
                                      schedule_date: Optional[str], metafields_result: Optional[Dict[str, Any]]) -> str:
     """shopify_update_product on a product REST will not write (more than REST_VARIANT_LIMIT variants).
 
-    Writes the variants through GraphQL (chunked, read back) only when the call holds nothing else; otherwise
-    writes nothing and says what could not be written."""
+    A call with only the basic variant fields goes straight to productVariantsBulkUpdate (chunked, read back);
+    anything else goes through _write_big_product (checked against a full read, written in steps, read back)."""
     pid = params.product_id
-    other = [k for k in product if k != "variants"]
-    if schedule_date:
-        other = [k for k in other if k != "status"] + ["status + scheduled publish (published_at)"]
-    inputs, problems = _variant_inputs(params.variants or [], zero_compare_clears=True)
-    not_writable = other + problems
     mf_note = ""
     if metafields_result:
-        mf_note = (" The metafields in this call were handled BEFORE this refusal (see _metafields): "
+        mf_note = (" The metafields in this call were handled BEFORE this (see _metafields): "
                    + json.dumps(metafields_result, default=str)[:300])
-    if not params.variants:
+    only_variants = set(product) <= {"variants"} and not schedule_date and bool(params.variants)
+    if only_variants:
+        inputs, problems = _variant_inputs(params.variants or [], zero_compare_clears=True)
+        basic_only = all(isinstance(v, dict) and all(k == "id" or k in _VARIANT_KEY_TO_GQL for k in v)
+                         for v in params.variants or [])
+        if problems and basic_only:
+            # Only basic variant fields, but some cannot be written (no id, listed twice, empty): refuse, nothing sent.
+            return (f"Error: NOT WRITTEN: product {pid}: {'; '.join(problems[:15])}"
+                    f"{' ...' if len(problems) > 15 else ''}. Nothing was written.{mf_note}")
+        if not problems:
+            try:
+                res = await _write_variants_verified(pid, inputs)
+            except VariantWriteError as e:
+                return f"Error: {e}{mf_note}"
+            out: Dict[str, Any] = {
+                "product_id": pid,
+                "_fallback": f"productVariantsBulkUpdate (REST {REST_VARIANT_LIMIT}-variant limit), read back",
+                **res,
+            }
+            if metafields_result:
+                out["_metafields"] = metafields_result
+            return _fmt(out)
+    if not product and not schedule_date:
         return (f"Error: NOT WRITTEN: product {pid} has more than {REST_VARIANT_LIMIT} variants and Shopify's REST "
-                f"product endpoint refuses to write it. Not written: {', '.join(other) or 'nothing was sent'}. "
-                f"This connector cannot write these fields on such a product yet.{mf_note}")
-    if not_writable:
-        shown = not_writable[:15]
-        more = f" (+{len(not_writable) - 15} more)" if len(not_writable) > 15 else ""
-        return (f"Error: NOT WRITTEN: product {pid} has more than {REST_VARIANT_LIMIT} variants and Shopify's REST "
-                f"product endpoint refuses to write it. Only these variant fields can be written on such a product "
-                f"(through productVariantsBulkUpdate): price, compare_at_price, sku, barcode, taxable, "
-                f"inventory_policy. Nothing was written, because this call also holds what cannot be: "
-                f"{'; '.join(shown)}{more}. Send the variant fields alone to write them.{mf_note}")
-    try:
-        res = await _write_variants_verified(pid, inputs)
-    except VariantWriteError as e:
-        return f"Error: {e}{mf_note}"
-    out: Dict[str, Any] = {
-        "product_id": pid,
-        "_fallback": f"productVariantsBulkUpdate (REST {REST_VARIANT_LIMIT}-variant limit), read back",
-        **res,
-    }
-    if metafields_result:
-        out["_metafields"] = metafields_result
-    return _fmt(out)
+                f"product endpoint refuses to write it; nothing was sent.{mf_note}")
+    res_text = await _write_big_product(pid, product, bool(schedule_date), mf_note)
+    if metafields_result and not res_text.startswith("Error"):
+        res = json.loads(res_text)
+        res["_metafields"] = metafields_result
+        return _fmt(res)
+    return res_text
 
 
 class DeleteProductInput(BaseModel):
@@ -1321,10 +1792,12 @@ async def shopify_bulk_edit_products(params: BulkEditProductsInput) -> str:
                                        body={"product": {"id": item.product_id, **product}})
                     except Exception as rest_err:
                         if _is_rest_variant_limit(rest_err):
-                            return {"product_id": item.product_id, "ok": False, "written": False,
-                                    "error": (f"NOT WRITTEN: the product has more than {REST_VARIANT_LIMIT} variants and "
-                                              f"Shopify's REST product endpoint refuses it; not written: "
-                                              f"{', '.join(product)}" + ("; its variants were not sent either" if inputs else ""))}
+                            # REST wrote nothing: write the whole edit (fields + variants) through GraphQL instead.
+                            text = await _write_big_product(
+                                item.product_id, {**product, **({"variants": item.variants} if item.variants else {})}, False)
+                            if text.startswith("Error"):
+                                return {"product_id": item.product_id, "ok": False, "error": text[7:][:500]}
+                            return {"product_id": item.product_id, "ok": True, "graphql": json.loads(text)}
                         raise
                 if inputs:
                     try:
@@ -1857,6 +2330,7 @@ async def shopify_get_collection_products(params: GetCollectionProductsInput) ->
         p        = {"limit": params.limit, "collection_id": params.collection_id}
         data     = await _request("GET", "products.json", params=p)
         products = data.get("products", [])
+        await _flag_cut_variant_lists(products)
         return _fmt({"count": len(products), "products": products})
     except Exception as e:
         return _error(e)
