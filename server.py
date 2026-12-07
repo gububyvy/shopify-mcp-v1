@@ -1039,12 +1039,12 @@ async def _write_big_product(pid: int, fields: Dict[str, Any], schedule: bool, m
                     if cur["_media"] or cur["_img"] is not None:
                         refuse.append(f"variant {num} image_id null (unlinking an image cannot be written on such a product)")
                     continue
+                if str(want).isdigit() and cur["_img"] == int(want):
+                    continue  # already shows that image: nothing to write, no media needed
                 if not str(want).isdigit() or int(want) not in full["image_to_media"]:
-                    refuse.append(f"variant {num} image_id {want} is not an image of this product")
+                    refuse.append(f"variant {num} image_id {want} is not an image of this product whose media is proven")
                     continue
-                mid = full["image_to_media"][int(want)]
-                if cur["_img"] != int(want):
-                    entry["mediaId"] = mid
+                entry["mediaId"] = full["image_to_media"][int(want)]
             else:
                 refuse.append(f"variant {num} {k}")
         if len(entry) > 1:
@@ -1288,7 +1288,9 @@ async def shopify_get_product(params: GetProductInput) -> str:
                     prod["_variants_truncated"] = False
                     prod["_variants_total"] = len(full["variants"])
                     prod["_variants_source"] = (f"GraphQL: all {len(full['variants'])} variants (REST lists at most "
-                                                f"{REST_VARIANT_LIMIT}); REST's first {len(variants)} cross-checked")
+                                                f"{REST_VARIANT_LIMIT}); REST's first {len(variants)} cross-checked; "
+                                                f"{len(full['media_to_image'])} of {full['media_count']} media proven "
+                                                f"to an image (an image link can be written only to those)")
                     prod["_variants_note"] = ("Read through GraphQL: weight, grams, fulfillment_service, created_at and "
                                               "updated_at of the variants are not included.")
                 else:
