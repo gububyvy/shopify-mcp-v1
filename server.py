@@ -887,6 +887,22 @@ async def _report_failed_put(pid: int, plan: Dict[str, Any], err: Exception) -> 
     return f"Error: {bad} The write itself errored ({err_txt}). Read the product before writing again."
 
 
+async def _options_replaced_report(pid: int, oplan: Dict[str, Any]):
+    """After a write with replace_options: read the variants and say which were removed and created.
+    Returns (report, None) or (None, an UNKNOWN error text when the read fails)."""
+    try:
+        now = [h["num"] for h in await _read_variant_ids(pid)]
+    except Exception as e:
+        return None, (f"Error: UNKNOWN: product {pid}: the options were sent, but its variants could not be read back "
+                      f"({str(e)[:150]}); check the product before writing again.")
+    removed = [n for n in oplan["before"] if n not in set(now)]
+    created = [n for n in now if n not in set(oplan["before"])]
+    return {"variants_before": len(oplan["before"]), "variants_after": len(now), "removed": removed,
+            "created": created,
+            "note": (f"{len(removed)} variants were removed and {len(created)} created by the option replace (stock, "
+                     f"order and feed links of the removed ones are gone)" if removed else "no variant was removed")}, None
+
+
 def _risky_options(options: List[Any]) -> List[str]:
     """Option entries a REST product write would treat as a NEW option set (no id, or a values list): Shopify then
     rebuilds the options and can delete and recreate every variant."""
@@ -1840,6 +1856,14 @@ async def shopify_update_product(params: UpdateProductInput) -> str:
             if not _is_rest_variant_limit(rest_err):
                 if vplan is not None:
                     return await _report_failed_put(params.product_id, vplan, rest_err)
+                if oplan is not None:
+                    rep_, err_ = await _options_replaced_report(params.product_id, oplan)
+                    err_txt = ("the request timed out" if isinstance(rest_err, httpx.TimeoutException)
+                               else _error(rest_err)[:200])
+                    if err_:
+                        return f"{err_} The write itself errored ({err_txt})."
+                    return (f"Error: THE WRITE ERRORED ({err_txt}); it may have landed. The variants read afterwards: "
+                            f"{json.dumps(rep_)}. Read the product before writing again.")
                 raise
             # Shopify's REST product endpoint refuses a product with more than 100 variants, and it refuses the WHOLE
             # PUT, so nothing of it was written. The only part this connector can write another way is the variant
@@ -1873,6 +1897,11 @@ async def shopify_update_product(params: UpdateProductInput) -> str:
             # Return the REST product with a scheduled flag
             prod = data.get("product", data)
             prod["_scheduled"] = {"publishDate": schedule_date, "publicationId": pub_id}
+            if oplan is not None:
+                rep_, err_ = await _options_replaced_report(params.product_id, oplan)
+                if err_:
+                    return err_
+                prod["_options_replaced"] = rep_
             if vplan is not None:
                 bad = await _check_variant_list_after(params.product_id, vplan)
                 if bad:
@@ -1883,19 +1912,10 @@ async def shopify_update_product(params: UpdateProductInput) -> str:
         if metafields_result:
             result["_metafields"] = metafields_result
         if oplan is not None:
-            try:
-                now = [h["num"] for h in await _read_variant_ids(params.product_id)]
-                removed = [n for n in oplan["before"] if n not in set(now)]
-                created = [n for n in now if n not in set(oplan["before"])]
-                result["_options_replaced"] = {
-                    "variants_before": len(oplan["before"]), "variants_after": len(now),
-                    "removed": removed, "created": created,
-                    "note": (f"{len(removed)} variants were removed and {len(created)} created by the option replace "
-                             f"(stock, order and feed links of the removed ones are gone)" if removed
-                             else "no variant was removed")}
-            except Exception as e:
-                return (f"Error: UNKNOWN: product {params.product_id}: the options were sent, but its variants could "
-                        f"not be read back ({str(e)[:150]}); check the product before writing again.")
+            rep_, err_ = await _options_replaced_report(params.product_id, oplan)
+            if err_:
+                return err_
+            result["_options_replaced"] = rep_
         if vplan is not None:
             bad = await _check_variant_list_after(params.product_id, vplan)
             if bad:
