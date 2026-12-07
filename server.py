@@ -638,6 +638,156 @@ mutation productOptionUpdate($productId: ID!, $option: OptionUpdateInput!, $opti
 """
 
 
+_VARIANT_GUARD_QUERY = """
+query variantGuard($id: ID!, $after: String) {
+  product(id: $id) {
+    variantsCount { count }
+    variants(first: 250, after: $after) {
+      pageInfo { hasNextPage endCursor }
+      nodes { id inventoryPolicy inventoryItem { tracked } }
+    }
+  }
+}
+"""
+
+
+async def _read_variant_ids(product_id: int) -> List[Dict[str, Any]]:
+    """Every variant of the product (id, inventory policy, tracked), paginated, checked against Shopify's own count.
+    Raises when the read is incomplete."""
+    gid = f"gid://shopify/Product/{product_id}"
+    nodes: List[Dict[str, Any]] = []
+    after = None
+    total = None
+    for _ in range(25):
+        d = await _graphql(_VARIANT_GUARD_QUERY, variables={"id": gid, "after": after})
+        prod = d.get("product")
+        if not isinstance(prod, dict):
+            raise RuntimeError(f"product {product_id} not found")
+        total = (prod.get("variantsCount") or {}).get("count")
+        conn = prod.get("variants") or {}
+        nodes += list(conn.get("nodes") or [])
+        page = conn.get("pageInfo") or {}
+        if not page.get("hasNextPage"):
+            break
+        after = page.get("endCursor")
+    else:
+        raise RuntimeError("more than 25 variant pages")
+    if not isinstance(total, int) or total != len(nodes):
+        raise RuntimeError(f"read {len(nodes)} variants but Shopify counts {total}")
+    out = []
+    for n in nodes:
+        out.append({"num": int(str(n["id"]).rsplit("/", 1)[-1]),
+                    "policy": str(n.get("inventoryPolicy") or "").lower() or None,
+                    "tracked": bool((n.get("inventoryItem") or {}).get("tracked"))})
+    return out
+
+
+async def _guard_variant_list(pid: int, variants: List[Dict[str, Any]], delete_missing: bool):
+    """Check a variants list BEFORE a REST product PUT, which REPLACES the list: every variant left out is deleted, a
+    new one is created tracked with 0 stock. Returns (refusal, plan). refusal is a "NOT WRITTEN" text or None. plan:
+    big (the product is over REST's limit: no REST PUT with variants), variants (the list to send, new variants with
+    their siblings' inventory settings), keep (ids that must still be there), delete (ids that must be gone),
+    new (how many new variants), new_tracked (what the new ones must show)."""
+    head = f"Error: NOT WRITTEN: product {pid}: nothing was written"
+    if not variants:
+        return (f"{head}: an empty variants list would delete every variant. Leave variants out to keep them."), None
+    try:
+        have = await _read_variant_ids(pid)
+    except Exception as e:
+        return (f"{head}: its variants could not be read to check the list against ({str(e)[:200]}); a REST product "
+                f"write REPLACES the variant list, so it is not sent without that check."), None
+    have_ids = [h["num"] for h in have]
+    have_set = set(have_ids)
+    sent: List[int] = []
+    problems: List[str] = []
+    new_entries = []
+    for i, v in enumerate(variants):
+        if not isinstance(v, dict):
+            problems.append(f"variants[{i}] is not an object")
+            continue
+        raw = v.get("id")
+        if raw in (None, ""):
+            new_entries.append(i)
+            continue
+        if not str(raw).strip().isdigit():
+            problems.append(f"variants[{i}] id {raw!r} is not a number")
+            continue
+        num = int(str(raw).strip())
+        if num in sent:
+            problems.append(f"variant {num} is listed twice")
+        elif num not in have_set:
+            problems.append(f"variant {num} is not on this product")
+        sent.append(num)
+    missing = [n for n in have_ids if n not in set(sent)]
+    big = len(have_ids) > REST_VARIANT_LIMIT
+    if problems:
+        return f"{head}: {'; '.join(problems[:15])}.", None
+    if missing and (big or not delete_missing):
+        shown = ", ".join(str(n) for n in missing[:30]) + (f" (+{len(missing) - 30} more)" if len(missing) > 30 else "")
+        why = (f"the product has {len(have_ids)} variants and this list leaves out {len(missing)}: {shown}. "
+               f"update_product sends the list as the product's COMPLETE variant list, so the ones left out would be "
+               f"deleted")
+        if big:
+            how = (" This product is over REST's limit of 100 variants (REST shows only the first 100: read the "
+                   "product with shopify_get_product, which lists them all). Deleting is not possible here. To change "
+                   "some variants only, use shopify_bulk_update_variants.")
+        else:
+            how = (" To change some variants only, use shopify_bulk_update_variants. To delete the ones left out on "
+                   "purpose, send delete_missing_variants: true.")
+        return f"{head}: {why}.{how}", None
+    if big and new_entries:
+        return (f"{head}: the product is over REST's limit of 100 variants; new variants cannot be added through "
+                f"update_product."), None
+    out_variants = [dict(v) for v in variants]
+    new_tracked = None
+    if new_entries:
+        tracked = {h["tracked"] for h in have}
+        policies = {h["policy"] for h in have}
+        for i in new_entries:
+            e = out_variants[i]
+            if "inventory_management" not in e:
+                if len(tracked) != 1:
+                    return (f"{head}: variants[{i}] is new and its siblings do not agree on inventory tracking; send "
+                            f"inventory_management for it (\"shopify\" or null)."), None
+                e["inventory_management"] = "shopify" if next(iter(tracked)) else None
+            if "inventory_policy" not in e:
+                if len(policies) != 1 or None in policies:
+                    return (f"{head}: variants[{i}] is new and its siblings do not agree on the inventory policy; "
+                            f"send inventory_policy for it (deny or continue)."), None
+                e["inventory_policy"] = next(iter(policies))
+        new_tracked = [out_variants[i].get("inventory_management") == "shopify" for i in new_entries]
+    return None, {"big": big, "variants": out_variants, "keep": sent, "delete": missing if delete_missing else [],
+                  "new": len(new_entries), "new_tracked": new_tracked}
+
+
+async def _check_variant_list_after(pid: int, plan: Dict[str, Any]) -> Optional[str]:
+    """After a REST PUT that held variants: read the variants back. None when the product shows exactly what was
+    sent (every kept variant there, every deleted one gone, the new ones with their inventory settings), else the text
+    of what differs."""
+    try:
+        after = await _read_variant_ids(pid)
+    except Exception as e:
+        return (f"UNKNOWN: product {pid}: the PUT was accepted, but its variants could not be read back "
+                f"({str(e)[:150]}); check the product before writing again.")
+    ids = [a["num"] for a in after]
+    issues = []
+    gone = [n for n in plan["keep"] if n not in ids]
+    if gone:
+        issues.append(f"variants {', '.join(map(str, gone[:20]))} are gone")
+    still = [n for n in plan["delete"] if n in ids]
+    if still:
+        issues.append(f"variants {', '.join(map(str, still[:20]))} were to be deleted and are still there")
+    new = [a for a in after if a["num"] not in set(plan["keep"])]
+    if len(new) != plan["new"]:
+        issues.append(f"{len(new)} new variants, {plan['new']} sent")
+    elif plan["new_tracked"] is not None and sorted(a["tracked"] for a in new) != sorted(plan["new_tracked"]):
+        issues.append("the new variants' inventory tracking is not what was sent "
+                      f"({sum(1 for a in new if a['tracked'])} of {len(new)} tracked)")
+    if issues:
+        return f"WRITTEN, BUT NOT AS SENT: product {pid}: {'; '.join(issues)}."
+    return None
+
+
 def _url_key(u: Any) -> Optional[str]:
     """A CDN file URL without its query string (?v=...), to match a REST image to a GraphQL media by its file."""
     u = str(u or "").split("?", 1)[0].strip().lower()
@@ -805,10 +955,21 @@ async def _flag_cut_variant_lists(products: List[Dict[str, Any]]) -> None:
                                    "shopify_get_product for all of them.")
 
 
-def _html_equal(a: Any, b: Any) -> bool:
+def _html_norm(x: Any) -> str:
+    """HTML as Shopify may store it: entities decoded, tag names lower case, <br/> and <br /> as <br>, quotes and
+    whitespace between tags evened out."""
+    import html as _html
     import re as _re
-    norm = lambda x: _re.sub(r"\s+", " ", _re.sub(r">\s+<", "><", str(x or ""))).strip()
-    return norm(a) == norm(b)
+    t = _html.unescape(str(x or ""))
+    t = _re.sub(r"<\s*(/?)\s*([a-zA-Z0-9]+)", lambda m: "<" + m.group(1) + m.group(2).lower(), t)
+    t = _re.sub(r"\s*/\s*>", ">", t)
+    t = t.replace("'", '"')
+    t = _re.sub(r">\s+<", "><", t)
+    return _re.sub(r"\s+", " ", t).strip()
+
+
+def _html_equal(a: Any, b: Any) -> bool:
+    return _html_norm(a) == _html_norm(b)
 
 
 # REST field -> productUpdate field
@@ -818,9 +979,16 @@ _BIG_WRITABLE = set(_BIG_PRODUCT_FIELDS) | set(_BIG_SEO_FIELDS) | {"tags", "opti
 
 
 def _tag_list(tags: Any) -> List[str]:
-    if isinstance(tags, list):
-        return [str(t).strip() for t in tags if str(t).strip()]
-    return [t.strip() for t in str(tags or "").split(",") if t.strip()]
+    """Tags trimmed, empty ones dropped, and one of each ignoring case (Shopify keeps one of "sale, Sale")."""
+    raw = [str(t) for t in tags] if isinstance(tags, list) else str(tags or "").split(",")
+    out: List[str] = []
+    seen: set = set()
+    for t in raw:
+        t = t.strip()
+        if t and t.lower() not in seen:
+            seen.add(t.lower())
+            out.append(t)
+    return out
 
 
 def _product_field_diffs(want: Dict[str, Any], p: Dict[str, Any]) -> List[str]:
@@ -830,18 +998,19 @@ def _product_field_diffs(want: Dict[str, Any], p: Dict[str, Any]) -> List[str]:
         if k == "descriptionHtml":
             ok = _html_equal(val, p.get(k))
         elif k == "tags":
-            ok = sorted(val) == sorted(_tag_list(p.get("tags")))
+            ok = sorted(t.lower() for t in _tag_list(val)) == sorted(t.lower() for t in _tag_list(p.get("tags")))
         elif k == "seo":
             have = p.get("seo") or {}
-            ok = all((val.get(x) or "") == (have.get(x) or "") for x in val)
+            ok = all(str(val.get(x) or "").strip() == str(have.get(x) or "").strip() for x in val)
         else:
-            ok = (val or "") == (p.get(k) or "")
+            ok = str(val or "").strip() == str(p.get(k) or "").strip()
         if not ok:
             out.append(k)
     return out
 
 
-async def _write_big_product(pid: int, fields: Dict[str, Any], schedule: bool, mf_note: str = "") -> str:
+async def _write_big_product(pid: int, fields: Dict[str, Any], schedule: bool, mf_note: str = "",
+                             rename_whole_value: bool = False) -> str:
     """Write a product REST will not write (more than REST_VARIANT_LIMIT variants) through GraphQL.
 
     Everything in the call is checked against a full read first; what cannot be written refuses the whole call.
@@ -869,10 +1038,10 @@ async def _write_big_product(pid: int, fields: Dict[str, Any], schedule: bool, m
     pf: Dict[str, Any] = {}
     for k, g in _BIG_PRODUCT_FIELDS.items():
         if k in fields and fields[k] is not None:
-            pf[g] = fields[k]
+            pf[g] = fields[k].strip() if isinstance(fields[k], str) else fields[k]
     if "tags" in fields and fields["tags"] is not None:
         pf["tags"] = _tag_list(fields["tags"])
-    seo_want = {g: fields[k] for k, g in _BIG_SEO_FIELDS.items() if k in fields and fields[k] is not None}
+    seo_want = {g: str(fields[k]).strip() for k, g in _BIG_SEO_FIELDS.items() if k in fields and fields[k] is not None}
     if seo_want:
         have = p.get("seo") or {}
         pf["seo"] = {"title": seo_want.get("title", have.get("title")),
@@ -893,11 +1062,11 @@ async def _write_big_product(pid: int, fields: Dict[str, Any], schedule: bool, m
         cur = opt_by_num.get(int(o["id"]))
         if cur is None:
             refuse.append(f"option {o['id']} is not on this product")
-        elif o["name"] != cur["name"]:
-            if any(x["name"] == o["name"] for x in options if x is not cur):
+        elif str(o["name"]).strip() != cur["name"]:
+            if any(x["name"] == str(o["name"]).strip() for x in options if x is not cur):
                 refuse.append(f"option name {o['name']!r} is already another option's")
             else:
-                name_changes[cur["id"]] = o["name"]
+                name_changes[cur["id"]] = str(o["name"]).strip()
 
     # (2b) option value renames and (3) variant fields, from the variants
     targets: List[Dict[str, set]] = [dict() for _ in options]
@@ -935,6 +1104,7 @@ async def _write_big_product(pid: int, fields: Dict[str, Any], schedule: bool, m
                 if not isinstance(new, str) or not new.strip():
                     refuse.append(f"variant {num} {k} is empty")
                     continue
+                new = new.strip()
                 targets[pos].setdefault(old, set()).add(new)
                 listed[pos][old] = listed[pos].get(old, 0) + 1
             elif k == "image_id":
@@ -979,6 +1149,12 @@ async def _write_big_product(pid: int, fields: Dict[str, Any], schedule: bool, m
                 refuse.append(f"{options[pos]['name']} value {old!r} not found")
                 continue
             n_all = sum(1 for x in full["variants"] if x["_opts"][pos] == old)
+            n_listed = listed[pos].get(old, 0)
+            if n_listed < n_all and not rename_whole_value:
+                refuse.append(f"{options[pos]['name']} {old!r} -> {new!r}: {n_all} variants have {old!r} and only "
+                              f"{n_listed} of them are in this call; a value is renamed on every variant that has it. "
+                              f"Send them all, or rename_whole_value: true")
+                continue
             value_renames.append({"pos": pos, "option": options[pos], "old": old, "new": new, "value_id": vid_,
                                   "count": n_all, "unlisted": n_all - listed[pos].get(old, 0)})
 
@@ -1028,8 +1204,11 @@ async def _write_big_product(pid: int, fields: Dict[str, Any], schedule: bool, m
             return fail(f"product fields ({', '.join(pf)})", None, f"{err or 'sent'}; the read-back failed ({str(e)[:150]})", left)
         diffs = _product_field_diffs(pf, full["p"])
         if diffs:
-            return fail(f"product fields ({', '.join(pf)})", False,
-                        f"{err + '; ' if err else ''}the read-back shows {', '.join(diffs)} unchanged", left)
+            landed = [k for k in pf if k not in diffs]
+            if landed:
+                done.append(f"product fields ({', '.join(landed)})")
+            return fail(f"product fields ({', '.join(diffs)})", False,
+                        f"{err + '; ' if err else ''}the read-back shows {', '.join(diffs)} not as sent", left)
         done.append(f"product fields ({', '.join(pf)})")
         out["product_fields"] = list(pf)
     # (2) productOptionUpdate, one option at a time
@@ -1188,15 +1367,21 @@ async def shopify_get_product(params: GetProductInput) -> str:
                 except Exception as e:
                     why = f"the full read through GraphQL failed ({str(e)[:200]})"
                 if why is None:
-                    prod["variants"] = [_rest_variant(params.product_id, v, full) for v in full["variants"]]
+                    # REST's own records for the variants it lists (all their fields), GraphQL's for the rest.
+                    rest_ids = {r.get("id") for r in variants}
+                    prod["variants"] = list(variants) + [_rest_variant(params.product_id, v, full)
+                                                         for v in full["variants"] if v["_num"] not in rest_ids]
                     prod["_variants_truncated"] = False
                     prod["_variants_total"] = len(full["variants"])
                     prod["_variants_source"] = (f"GraphQL: all {len(full['variants'])} variants (REST lists at most "
                                                 f"{REST_VARIANT_LIMIT}); REST's first {len(variants)} cross-checked; "
                                                 f"{len(full['media_to_image'])} of {full['media_count']} media proven "
                                                 f"to an image (an image link can be written only to those)")
-                    prod["_variants_note"] = ("Read through GraphQL: weight, grams, fulfillment_service, created_at and "
-                                              "updated_at of the variants are not included.")
+                    prod["_variants_note"] = (f"The first {len(variants)} are REST's records; variants "
+                                              f"{len(variants) + 1}-{len(full['variants'])} were read through GraphQL "
+                                              "and lack inventory_item_id, inventory_management, requires_shipping, "
+                                              "weight, weight_unit, grams, old_inventory_quantity, fulfillment_service, "
+                                              "created_at and updated_at.")
                 else:
                     prod["_variants_truncated"] = True
                     prod["_variants_total"] = total
@@ -1257,6 +1442,8 @@ class UpdateProductInput(BaseModel):
     published_at: Optional[str]  = Field(default=None, description="ISO 8601 publish date (e.g. '2026-04-21T09:00:00Z'). Combined with status='active', schedules future publication. Set to null to unpublish.")
     metafields_global_title_tag:       Optional[str] = Field(default=None, description="SEO title tag")
     metafields_global_description_tag: Optional[str] = Field(default=None, description="SEO meta description")
+    delete_missing_variants: Optional[bool] = Field(default=None, description="With variants: the list is the product's COMPLETE variant list, and a variant left out is deleted. Without this flag such a list is refused (nothing written). Never on a product over 100 variants.")
+    rename_whole_value: Optional[bool] = Field(default=None, description="On a product over 100 variants an option value is renamed on EVERY variant that has it. Without this flag, a rename where some of those variants are not in the call is refused.")
     metafields: Optional[List[Dict[str, Any]]] = Field(default=None, description="Product metafields for Google Shopping. Each dict needs: namespace, key, value, type. Example: [{\"namespace\": \"shopify\", \"key\": \"target-gender\", \"value\": \"Female\", \"type\": \"string\"}, {\"namespace\": \"shopify\", \"key\": \"dress-occasion\", \"value\": \"Wedding\", \"type\": \"string\"}]. Common keys: age-group, color-pattern, dress-occasion, dress-style, fabric, neckline, skirt-dress-length-type, sleeve-length-type, target-gender, fit.")
 
 async def _get_online_store_publication_id() -> Optional[str]:
@@ -1287,6 +1474,16 @@ async def shopify_update_product(params: UpdateProductInput) -> str:
     This uses GraphQL publishablePublish internally since REST cannot schedule.
     """
     try:
+        # A REST product PUT REPLACES the variant list: check the list against the product's real variants BEFORE
+        # anything is written (metafields included). Iris incident 7-12-2026: 104 variants read as 100, 4 deleted.
+        vplan = None
+        if params.variants is not None:
+            refusal, vplan = await _guard_variant_list(params.product_id, params.variants, bool(params.delete_missing_variants))
+            if refusal:
+                return refusal
+        elif params.delete_missing_variants:
+            return f"Error: NOT WRITTEN: product {params.product_id}: delete_missing_variants needs the variants list."
+
         # Detect scheduling intent: future published_at means "schedule" not "publish now"
         schedule_date = None
         if params.published_at:
@@ -1307,6 +1504,8 @@ async def shopify_update_product(params: UpdateProductInput) -> str:
                 product[field] = val
         if params.published_at is not None and not schedule_date:
             product["published_at"] = params.published_at
+        if vplan is not None:
+            product["variants"] = vplan["variants"]
 
         # Handle metafields via GraphQL metafieldsSet
         metafields_result = None
@@ -1492,6 +1691,9 @@ async def shopify_update_product(params: UpdateProductInput) -> str:
         if not product and metafields_result is not None:
             return _fmt({"id": params.product_id, "_metafields": metafields_result})
 
+        if vplan is not None and vplan["big"]:
+            # Over REST's limit: never a REST PUT with variants (REST shows 100, the rest would be at risk).
+            return await _update_over_variant_limit(params, product, schedule_date, metafields_result)
         try:
             data = await _request("PUT", f"products/{params.product_id}.json", body={"product": product})
         except Exception as rest_err:
@@ -1529,11 +1731,21 @@ async def shopify_update_product(params: UpdateProductInput) -> str:
             # Return the REST product with a scheduled flag
             prod = data.get("product", data)
             prod["_scheduled"] = {"publishDate": schedule_date, "publicationId": pub_id}
+            if vplan is not None:
+                bad = await _check_variant_list_after(params.product_id, vplan)
+                if bad:
+                    return f"Error: {bad}"
             return _fmt(prod)
 
         result = data.get("product", data)
         if metafields_result:
             result["_metafields"] = metafields_result
+        if vplan is not None:
+            bad = await _check_variant_list_after(params.product_id, vplan)
+            if bad:
+                return f"Error: {bad}"
+            result["_variants_check"] = {"verified": True, "variants": len(vplan["keep"]) + vplan["new"],
+                                         "deleted": len(vplan["delete"]), "created": vplan["new"]}
         return _fmt(result)
     except Exception as e:
         return _error(e)
@@ -1575,7 +1787,7 @@ async def _update_over_variant_limit(params: "UpdateProductInput", product: Dict
     if not product and not schedule_date:
         return (f"Error: NOT WRITTEN: product {pid} has more than {REST_VARIANT_LIMIT} variants and Shopify's REST "
                 f"product endpoint refuses to write it; nothing was sent.{mf_note}")
-    res_text = await _write_big_product(pid, product, bool(schedule_date), mf_note)
+    res_text = await _write_big_product(pid, product, bool(schedule_date), mf_note, bool(params.rename_whole_value))
     if metafields_result and not res_text.startswith("Error"):
         res = json.loads(res_text)
         res["_metafields"] = metafields_result
@@ -1706,6 +1918,7 @@ class BulkProductEditItem(BaseModel):
     metafields_global_title_tag:       Optional[str] = Field(default=None, description="SEO title")
     metafields_global_description_tag: Optional[str] = Field(default=None, description="SEO description")
     variants:     Optional[List[Dict[str, Any]]] = Field(default=None, description="Variant updates [{id, price, compareAtPrice, sku, barcode, taxable, inventoryPolicy}] via GraphQL productVariantsBulkUpdate")
+    rename_whole_value: Optional[bool] = Field(default=None, description="See shopify_update_product")
 
 
 class BulkEditProductsInput(BaseModel):
@@ -1761,7 +1974,8 @@ async def shopify_bulk_edit_products(params: BulkEditProductsInput) -> str:
                         if _is_rest_variant_limit(rest_err):
                             # REST wrote nothing: write the whole edit (fields + variants) through GraphQL instead.
                             text = await _write_big_product(
-                                item.product_id, {**product, **({"variants": item.variants} if item.variants else {})}, False)
+                                item.product_id, {**product, **({"variants": item.variants} if item.variants else {})}, False,
+                                rename_whole_value=bool(item.rename_whole_value))
                             if text.startswith("Error"):
                                 return {"product_id": item.product_id, "ok": False, "error": text[7:][:500]}
                             return {"product_id": item.product_id, "ok": True, "graphql": json.loads(text)}
