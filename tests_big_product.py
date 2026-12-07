@@ -155,6 +155,10 @@ class BigStore:
     # ---- GraphQL
     async def graphql(self, query, variables=None, _retried=False):
         variables = variables or {}
+        if "query optionGuard" in query:
+            return {"product": {"variantsCount": {"count": len(self.variants)},
+                                "options": [{"id": o["id"], "name": o["name"], "position": o["position"]}
+                                            for o in self.options]}}
         if "query variantGuard" in query:
             start = int(variables.get("after") or 0)
             page = self.variants[start:start + 250]

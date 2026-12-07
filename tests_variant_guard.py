@@ -69,12 +69,18 @@ class RestStore:
 
     async def request(self, method, path, params=None, body=None, _retried=False):
         if method == "GET" and path == f"products/{PID}.json":
+            if self.f.get("get_fails_after_put") and self.puts:
+                raise RuntimeError("read timeout")
             return {"product": {"id": PID, "title": self.title, "variants": copy.deepcopy(self.variants[:100]),
                                 "images": []}}
         if method == "PUT" and path == f"products/{PID}.json":
             self.puts.append(copy.deepcopy(body))
             if self.f.get("put_timeout") == "before":
                 raise httpx.ReadTimeout("timed out")
+            if self.f.get("put_status"):
+                code, msg = self.f["put_status"]
+                req = httpx.Request("PUT", "https://teststore.myshopify.com/admin/api/2024-10/products.json")
+                raise httpx.HTTPStatusError(str(code), request=req, response=httpx.Response(code, request=req, json={"errors": msg}))
             if len(self.variants) > 100:
                 req = httpx.Request("PUT", "https://teststore.myshopify.com/admin/api/2024-10/products.json")
                 resp = httpx.Response(422, request=req, json={"errors": {"base": [
@@ -122,6 +128,9 @@ class RestStore:
                 self.add_variant("Racer")
             if self.f.get("put_timeout") == "after":
                 raise httpx.ReadTimeout("timed out")
+            if self.f.get("put_502_after"):
+                req = httpx.Request("PUT", "https://teststore.myshopify.com/admin/api/2024-10/products.json")
+                raise httpx.HTTPStatusError("502", request=req, response=httpx.Response(502, request=req, text="Bad Gateway"))
             return {"product": {"id": PID, "title": self.title, "variants": copy.deepcopy(self.variants[:100])}}
         raise AssertionError(f"unexpected REST {method} {path}")
 
@@ -147,6 +156,12 @@ class RestStore:
                                                         "inventoryItem": {"tracked": v["inventory_management"] == "shopify"},
                                                         "selectedOptions": [{"name": "Size", "value": v["option1"]}]}
                                                        for v in page]}}}
+        if "query optionGuard" in query:
+            if self.f.get("option_read_fails"):
+                raise RuntimeError("read timeout")
+            return {"product": {"variantsCount": {"count": len(self.variants)},
+                                "options": [{"id": f"gid://shopify/ProductOption/{o['id']}", "name": o["name"],
+                                             "position": o["position"]} for o in self.options]}}
         if "metafieldsSet" in query:
             self.metafields += copy.deepcopy(variables["metafields"])
             return {"metafieldsSet": {"metafields": variables["metafields"], "userErrors": []}}
@@ -357,6 +372,61 @@ check("option rename by id: written, no variant deleted", not out.startswith("Er
 s = RestStore(5); install(s)
 out = upd(title="x", replace_options=True)
 check("replace_options without options: NOT WRITTEN", out.startswith("Error: NOT WRITTEN") and not s.puts, out[:300])
+
+print("round 7: a refused write is never 'written'; partial options lists")
+
+# E1. Shopify refuses the PUT (422 price is invalid): NOT WRITTEN, Shopify's reason, no read-back claims.
+s = RestStore(10, put_status=(422, {"price": ["is invalid"]})); install(s); before = s.snap()
+out = upd(variants=full_list(s, price="abc"))
+check("422 'price is invalid': NOT WRITTEN: Shopify refused", out.startswith("Error: NOT WRITTEN: Shopify refused")
+      and "price" in out and "WRITTEN, BUT" not in out and s.snap()[1] == before[1], out[:300])
+# E2. 403 and 404: the same.
+for code in (400, 403, 404):
+    s = RestStore(5, put_status=(code, "nope")); install(s)
+    out = upd(variants=full_list(s, price="12.00"))
+    check(f"{code}: NOT WRITTEN: Shopify refused", out.startswith("Error: NOT WRITTEN: Shopify refused"), out[:200])
+# E3. A 502 after the write landed: the sent fields are read back and all match: written, the answer lost.
+s = RestStore(10, put_502_after=True); install(s)
+out = upd(title="New", variants=full_list(s, price="12.00"))
+check("502 after landing, every field read back as sent: WRITTEN, BUT THE ANSWER WAS LOST",
+      out.startswith("Error: WRITTEN, BUT THE ANSWER WAS LOST") and "read back" in out, out[:300])
+# E4. A timeout before anything landed, prices only (nothing deleted or created): never 'WRITTEN'.
+s = RestStore(10, put_timeout="before"); install(s)
+out = upd(variants=full_list(s, price="12.00"))
+check("timeout, prices not landed: not reported as written, the price named", "WRITTEN, BUT" not in out
+      and not out.startswith("Error: WRITTEN") and "price" in out, out[:300])
+# E5. A timeout after landing, but the fields cannot be read back: UNKNOWN (fields not read back).
+s = RestStore(10, put_timeout="after", get_fails_after_put=True); install(s)
+out = upd(variants=full_list(s, price="12.00"))
+check("timeout + fields unreadable: UNKNOWN (fields not read back)", out.startswith("Error: UNKNOWN")
+      and "not read back" in out and "WRITTEN, BUT" not in out, out[:300])
+# E6. A timeout after landing with a field REST does not show (SEO title): UNKNOWN, that field named.
+s = RestStore(10, put_timeout="after"); install(s)
+out = upd(metafields_global_title_tag="SEO", variants=full_list(s, price="12.00"))
+check("timeout + a field REST does not show: UNKNOWN, the field named", out.startswith("Error: UNKNOWN")
+      and "metafields_global_title_tag" in out and "WRITTEN, BUT" not in out, out[:300])
+
+# Q1. An options list with an id that is not on this product: refused.
+s = RestStore(5); install(s); before = s.snap()
+out = upd(options=[{"id": 99, "name": "Size"}])
+check("option id not on the product: NOT WRITTEN", out.startswith("Error: NOT WRITTEN") and "99" in out
+      and not s.puts and s.snap() == before, out[:300])
+# Q2. A shorter options list (the product has 2 options, 1 sent): refused unless replace_options.
+s = RestStore(5); s.options.append({"id": 3, "name": "Color", "position": 2}); install(s); before = s.snap()
+out = upd(options=[{"id": 1, "name": "Taille"}])
+check("1 of 2 options sent: NOT WRITTEN, the left-out option named", out.startswith("Error: NOT WRITTEN")
+      and "Color" in out and not s.puts and s.snap() == before, out[:300])
+s = RestStore(5); s.options.append({"id": 3, "name": "Color", "position": 2}); install(s)
+out = upd(options=[{"id": 1, "name": "Taille"}], replace_options=True)
+check("  ... with replace_options: written and the variants read back", len(s.puts) == 1 and "_options_replaced" in out, out[:300])
+# Q3. All options with their ids: unchanged behaviour.
+s = RestStore(5); s.options.append({"id": 3, "name": "Color", "position": 2}); install(s)
+out = upd(options=[{"id": 1, "name": "Taille"}, {"id": 3, "name": "Couleur"}])
+check("all options by id: written", not out.startswith("Error") and [o["name"] for o in s.options] == ["Taille", "Couleur"], out[:300])
+# Q4. The options cannot be read: refused.
+s = RestStore(5, option_read_fails=True); install(s)
+out = upd(options=[{"id": 1, "name": "Taille"}])
+check("options unreadable: NOT WRITTEN", out.startswith("Error: NOT WRITTEN") and not s.puts, out[:300])
 
 print()
 print(f"{len(fouten)} failures" if fouten else "all probes passed")
