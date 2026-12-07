@@ -2122,6 +2122,151 @@ async def shopify_delete_product(params: DeleteProductInput) -> str:
         return _error(e)
 
 
+_IMAGE_LINKS_QUERY = """
+query imageLinks($id: ID!, $after: String) {
+  product(id: $id) {
+    variantsCount { count }
+    variants(first: 100, after: $after) {
+      pageInfo { hasNextPage endCursor }
+      nodes { id image { id } }
+    }
+  }
+}
+"""
+
+
+async def _read_image_links(product_id: int) -> Dict[int, int]:
+    """variant id -> the REST image id it shows, for EVERY variant (GraphQL, past REST's 100), checked against
+    Shopify's own count. Raises when the read is incomplete or a link cannot be understood."""
+    gid = f"gid://shopify/Product/{product_id}"
+    links: Dict[int, int] = {}
+    seen = 0
+    after = None
+    total = None
+    for _ in range(30):
+        d = await _graphql(_IMAGE_LINKS_QUERY, variables={"id": gid, "after": after})
+        prod = d.get("product")
+        if not isinstance(prod, dict):
+            raise RuntimeError(f"product {product_id} not found")
+        total = (prod.get("variantsCount") or {}).get("count")
+        conn = prod.get("variants") or {}
+        for n in conn.get("nodes") or []:
+            seen += 1
+            img = (n.get("image") or {}).get("id")
+            if img:
+                num = _image_num(img)
+                if num is None:
+                    raise RuntimeError(f"variant {n.get('id')} shows an image id that is not a product image: {img}")
+                links[int(str(n["id"]).rsplit("/", 1)[-1])] = num
+        page = conn.get("pageInfo") or {}
+        if not page.get("hasNextPage"):
+            break
+        after = page.get("endCursor")
+    else:
+        raise RuntimeError("more than 30 variant pages")
+    if not isinstance(total, int) or total != seen:
+        raise RuntimeError(f"read {seen} variants but Shopify counts {total}")
+    return links
+
+
+async def _read_product_images(product_id: int) -> List[Dict[str, Any]]:
+    """The product's images (REST images.json), in position order."""
+    imgs = list((await _request("GET", f"products/{product_id}/images.json")).get("images") or [])
+    return sorted(imgs, key=lambda im: (im.get("position") or 0, im.get("id") or 0))
+
+
+class DeleteProductImageInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    product_id: int = Field(..., description="Product ID the image belongs to")
+    image_id: int = Field(..., description="The REST image id to delete (as shopify_get_product lists it under images)")
+    unlink_variants: Optional[bool] = Field(default=False, description="The image is linked to variants: delete it anyway (those variants are left without an image). Without this flag such an image is not deleted.")
+    dry_run: Optional[bool] = Field(default=False, description="Only report what would happen (the image, its linked variants, the image count before/after, or why it would be refused); nothing is deleted.")
+
+
+@mcp.tool(
+    name="shopify_delete_product_image",
+    annotations={"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
+)
+async def shopify_delete_product_image(params: DeleteProductImageInput) -> str:
+    """Delete ONE image of a product (a single REST DELETE of that image, never an image list).
+
+    Before: the image must be on the product, and the variants linked to it are read (REST and GraphQL, every
+    variant); linked variants refuse the delete unless unlink_variants is true. dry_run only reports. After: the
+    images are read back (that image gone, one fewer, every other image unchanged in id, file and order)."""
+    pid, iid = params.product_id, params.image_id
+    head = f"Error: NOT DELETED: product {pid}, image {iid}: nothing was deleted"
+    try:
+        images = await _read_product_images(pid)
+    except Exception as e:
+        return f"{head}: its images could not be read ({str(e)[:200]})."
+    target = next((im for im in images if im.get("id") == iid), None)
+    if target is None:
+        shown = ", ".join(str(im.get("id")) for im in images[:30])
+        return f"{head}: image {iid} is not on product {pid} (its images: {shown or 'none'})."
+    try:
+        links = await _read_image_links(pid)
+    except Exception as e:
+        return (f"{head}: the variants linked to the image could not be read ({str(e)[:200]}); without that read it "
+                f"is not known which variants would lose their image.")
+    linked = sorted({int(v) for v in target.get("variant_ids") or []} | {v for v, i in links.items() if i == iid})
+    refusal = None
+    if linked and not params.unlink_variants:
+        refusal = (f"{head}: {len(linked)} variants show this image ({', '.join(map(str, linked[:30]))}"
+                   + (f" +{len(linked) - 30} more" if len(linked) > 30 else "")
+                   + "); deleting it leaves them without an image. Link them to another image first, or only if they "
+                     "may lose it: unlink_variants: true.")
+    plan = {"product_id": pid, "image_id": iid, "position": target.get("position"), "src": target.get("src"),
+            "alt": target.get("alt"), "images_before": len(images), "images_after": len(images) - 1,
+            "linked_variants": linked}
+    if params.dry_run:
+        return _fmt({"dry_run": True, "would_delete": refusal is None, "refusal": refusal, **plan})
+    if refusal:
+        return refusal
+
+    err = None
+    try:
+        await _request("DELETE", f"products/{pid}/images/{iid}.json")
+    except Exception as e:
+        if _shopify_refused(e) and not (isinstance(e, httpx.HTTPStatusError) and e.response.status_code == 404):
+            return f"Error: NOT DELETED: Shopify refused ({_put_err_text(e)}): product {pid}, image {iid}."
+        err = e  # a timeout, a 5xx, a 404 (gone already?): the read-back says what is there
+
+    err_note = f" The delete itself errored ({_put_err_text(err)})." if err is not None else ""
+    try:
+        after = await _read_product_images(pid)
+    except Exception as e:
+        return (f"Error: UNKNOWN: product {pid}, image {iid}: the delete was sent, but the images could not be read "
+                f"back ({str(e)[:150]}).{err_note} Check the product before deleting again.")
+    ids_after = [im.get("id") for im in after]
+    if iid in ids_after:
+        why = "the delete errored and" if err is not None else "Shopify answered OK, but"
+        return (f"{head}: {why} the image is still there ({len(after)} images).{err_note}")
+    others_before = [im for im in images if im.get("id") != iid]
+    before_ids = [im.get("id") for im in others_before]
+    gone = [i for i in before_ids if i not in ids_after]
+    extra = [i for i in ids_after if i not in before_ids]
+    problems = []
+    if gone:
+        problems.append(f"images {', '.join(map(str, gone[:20]))} are gone too")
+    if extra:
+        problems.append(f"images {', '.join(map(str, extra[:20]))} are new")
+    if not gone and not extra and before_ids != ids_after:
+        problems.append(f"the order of the other images changed (before {before_ids[:20]}, after {ids_after[:20]})")
+    src_before = {im.get("id"): _url_key(im.get("src")) for im in others_before}
+    changed = [im.get("id") for im in after if im.get("id") in src_before and _url_key(im.get("src")) != src_before[im.get("id")]]
+    if changed:
+        problems.append(f"images {', '.join(map(str, changed[:20]))} show another file")
+    if problems:
+        return (f"Error: DELETED, BUT THE OTHER IMAGES CHANGED: product {pid}: image {iid} is gone "
+                f"({len(images)} -> {len(after)} images), and {'; '.join(problems)}.{err_note}")
+    result = {"deleted": iid, "product_id": pid, "images_before": len(images), "images_after": len(after),
+              "others_unchanged": True, "unlinked_variants": linked}
+    if err is not None:
+        return (f"Error: DELETED, BUT THE ANSWER WAS LOST: the delete errored ({_put_err_text(err)}); read back, the "
+                f"image is gone and the other images are unchanged: {json.dumps(result)}. Do not repeat this call.")
+    return _fmt(result)
+
+
 # ---------------------------------------------------------------------------
 # VARIANT BULK OPERATIONS (GraphQL) — works on products with 100+ variants
 # REST variant/product endpoints fail on products with >= 100 variants; these
