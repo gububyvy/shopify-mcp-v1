@@ -142,7 +142,9 @@ s = FakeStore(130); install(s); before = s.snapshot()
 out = upd(title="New", body_html="<p>x</p>", options=[{"id": 1, "name": "Size"}],
           variants=[{"id": 9000 + i, "option1": f"N{i}", "image_id": 5} for i in range(130)])
 check("evidence push (title/body/options/option1/image_id): refused", out.startswith("Error: NOT WRITTEN"), out[:200])
-check("  ... names what was not written", "title" in out and "body_html" in out and "option1" in out and "image_id" in out)
+# Since round 4 such a call is planned against a full GraphQL read (tests_big_product.py); this fake store has none,
+# so the plan cannot be made and nothing is written.
+check("  ... says the product could not be read to plan it", "could not be read" in out, out[:200])
 check("  ... nothing written", s.snapshot() == before and s.pvbu_calls == [])
 
 # 2. Title + prices: the prices COULD be written, but the title cannot: refuse everything (no half write).
