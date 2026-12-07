@@ -68,6 +68,17 @@ class FakeStore:
         raise AssertionError(f"unexpected REST {method} {path}")
 
     async def graphql(self, query, variables=None, _retried=False):
+        if "query variantGuard" in query:
+            if self.faults.get("guard_fails"):
+                raise RuntimeError("guard read timeout")
+            ids = list(self.variants)
+            start = int(variables.get("after") or 0)
+            page = ids[start:start + 250]
+            more = start + 250 < len(ids)
+            return {"product": {"variantsCount": {"count": len(ids)},
+                                "variants": {"pageInfo": {"hasNextPage": more, "endCursor": str(start + 250) if more else None},
+                                             "nodes": [{"id": f"gid://shopify/ProductVariant/{i}", "inventoryPolicy": "DENY",
+                                                        "inventoryItem": {"tracked": False}} for i in page]}}}
         if "productVariantsBulkUpdate" in query:
             n = len(self.pvbu_calls) + 1
             chunk = variables["variants"]
