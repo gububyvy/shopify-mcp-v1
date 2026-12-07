@@ -329,6 +329,25 @@ s = RestStore(5); install(s)
 out = upd(options=[{"name": "Size"}], replace_options=True)
 check("replace_options: written, the 5 removed variants named", len(s.puts) == 1 and "40000" in out and "40004" in out
       and "removed" in out.lower(), out[:500])
+# O3b. replace_options with a future publish date (the schedule path): the removed variants are reported there too.
+s = RestStore(5); install(s)
+async def _pub():
+    return "gid://shopify/Publication/1"
+server._get_online_store_publication_id = _pub
+_g = s.graphql
+async def _gql(query, variables=None, _retried=False):
+    if "publishablePublish" in query:
+        return {"publishablePublish": {"publishable": {"id": "x"}, "userErrors": []}}
+    return await _g(query, variables)
+server._graphql = _gql
+out = upd(options=[{"name": "Size"}], replace_options=True, status="active", published_at="2099-01-01T00:00:00Z")
+check("replace_options + schedule: the removed variants reported", "_options_replaced" in out and "40000" in out, out[:400])
+# O3c. replace_options and the PUT times out: what happened is reported, never "try again".
+s = RestStore(5, put_timeout="before"); install(s)
+out = upd(options=[{"name": "Size"}], replace_options=True)
+check("replace_options + timeout: reported, not 'try again'", out.startswith("Error") and "try again" not in out.lower()
+      and "removed" in out, out[:400])
+
 # O4. An option rename with its id: unchanged behaviour, no guard read needed.
 s = RestStore(5); install(s)
 out = upd(options=[{"id": 1, "name": "Taille"}])
