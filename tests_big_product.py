@@ -496,6 +496,22 @@ check("conflicting proofs: image_id of the conflict refused, nothing written", o
 o6 = upd(variants=[{"id": vid(0), "image_id": img(5)}])
 check("  ... an image outside the conflict still writes and verifies", ok_json(o6).get("verified") is True and s.variants[0]["mediaId"] == media(5), o6[:300])
 
+# I6. No media proven at all, but each variant shows its own image id (the shape a live store may have): the push-35
+#     plan, which repeats every current image_id, needs no media and is written; changing an image is refused.
+F6 = dict(media_image_source=True, variant_no_media=True, images_fail=True)
+s = BigStore(**F6); install(s)
+o7 = upd(title="Women's Lace Up Sneakers with Strap", variants=harlow_variants(s, rename={"Khaki": "Taupe"}))
+j7 = ok_json(o7)
+check("no media proven: push-35 shape (same images) written and verified, no image write", j7.get("verified") is True
+      and s.opt_names(0).count("Taupe") == 1 and not any(c.startswith("pvbu") for c in s.calls), o7[:300] + str(s.calls))
+s = BigStore(**F6); install(s)
+before = s.snap()
+o8 = upd(variants=[{"id": vid(0), "image_id": img(10)}])
+check("  ... a changed image with no proven media: refused, nothing written", o8.startswith("Error: NOT WRITTEN")
+      and "media is proven" in o8 and s.snap() == before, o8[:300])
+s, out = full_read()
+check("get_product says how many media are proven", "13 of 13 media proven" in out.get("_variants_source", ""), out.get("_variants_source", ""))
+
 print()
 print(f"{len(fouten)} failures" if fouten else "all probes passed")
 sys.exit(1 if fouten else 0)
