@@ -32,7 +32,7 @@ def check(naam, ok, extra=""):
 
 class FakeStore:
     """One product with n variants. Faults: fail_chunk (raise on that pvbu call), user_error_chunk, drop_writes
-    (Shopify says ok but stores nothing), short_confirm (confirms one variant fewer), read_fails."""
+    (Shopify says ok but stores nothing), drop_chunk (the same, for that one chunk only), short_confirm (confirms one variant fewer), read_fails."""
 
     def __init__(self, n, **faults):
         self.title = "Old title"
@@ -93,7 +93,7 @@ class FakeStore:
                 v = self.variants.get(vid)
                 if v is None:
                     continue
-                if not self.faults.get("drop_writes"):
+                if not self.faults.get("drop_writes") and self.faults.get("drop_chunk") != n:
                     for k, val in e.items():
                         if k != "id":
                             v[k] = val
@@ -223,7 +223,7 @@ check("  ... all 300 written", all(v["price"] == "12.95" for v in s.variants.val
 # 13. The second chunk fails: says the first 250 WERE written and nothing after.
 s = FakeStore(300, fail_chunk=2); install(s)
 out = run(server.shopify_bulk_update_variants(server.BulkUpdateVariantsInput(product_id=PID, variants=prices(300))))
-check("chunk 2 fails: PARTIALLY WRITTEN with counts", out.startswith("Error: PARTIALLY WRITTEN") and "250 of 300" in out, out[:250])
+check("chunk 2 fails: PARTIALLY WRITTEN, 250 of 300 as read back", out.startswith("Error: PARTIALLY WRITTEN") and "read-back shows 250" in out and "In all 250 of 300" in out, out[:300])
 
 # 13b. Chunk 2 times out but Shopify applied it: read back, counted as written, the run finishes verified.
 s = FakeStore(300, landed_then_timeout=(2, 50)); install(s)
@@ -240,6 +240,25 @@ check("time-out after part landed: PARTIALLY WRITTEN 100 of 250, chunk 2 not sen
 s = FakeStore(300, fail_chunk=1, read_fails=True); install(s)
 out = run(server.shopify_bulk_update_variants(server.BulkUpdateVariantsInput(product_id=PID, variants=prices(300))))
 check("failure + read-back failure: UNKNOWN", out.startswith("Error: UNKNOWN"), out[:250])
+
+# 13e. Chunk 1 is confirmed but stores nothing, chunk 2 is refused (userError): nothing landed, so NOT WRITTEN with
+#      0 of 300 (the old answer was "PARTIALLY WRITTEN: chunks 1-1 (250 of 300) were written and verified").
+s = FakeStore(300, drop_chunk=1, user_error_chunk=2); install(s); before = s.snapshot()
+out = run(server.shopify_bulk_update_variants(server.BulkUpdateVariantsInput(product_id=PID, variants=prices(300))))
+check("chunk 1 confirmed but empty + chunk 2 userError: NOT WRITTEN, 0 of 300",
+      out.startswith("Error: NOT WRITTEN") and "In all 0 of 300" in out and "verified" not in out
+      and s.snapshot() == before and s.reads >= 1, out[:300])
+
+# 13f. Chunk 2 fails and the read-back of chunk 1 fails: chunk 1 is "confirmed, NOT read back", the answer UNKNOWN.
+s = FakeStore(300, fail_chunk=2, read_fails=True); install(s)
+out = run(server.shopify_bulk_update_variants(server.BulkUpdateVariantsInput(product_id=PID, variants=prices(300))))
+check("chunk 2 fails, chunk 1 cannot be read back: UNKNOWN, 'NOT read back'",
+      out.startswith("Error: UNKNOWN") and "NOT read back" in out and "PARTIALLY" not in out, out[:300])
+
+# 13g. Chunk 1 is confirmed but stores nothing and chunk 2 goes through: the final read-back catches it.
+s = FakeStore(300, drop_chunk=1); install(s)
+out = run(server.shopify_bulk_update_variants(server.BulkUpdateVariantsInput(product_id=PID, variants=prices(300))))
+check("chunk 1 confirmed but empty, chunk 2 fine: WRITE DID NOT LAND", out.startswith("Error: WRITE DID NOT LAND"), out[:200])
 
 # 14. The first chunk has userErrors: NOT WRITTEN, no second chunk sent.
 s = FakeStore(300, user_error_chunk=1); install(s)

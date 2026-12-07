@@ -503,8 +503,8 @@ async def _chunk_landed(product_id: int, chunk: List[Dict[str, Any]]) -> Optiona
 async def _write_variants_verified(product_id: int, inputs: List[Dict[str, Any]]) -> Dict[str, Any]:
     """productVariantsBulkUpdate in chunks of VARIANT_BULK_CHUNK, then a read-back of every variant.
 
-    Raises VariantWriteError when a chunk fails (saying how many variants were already written) or when the
-    read-back differs from what was sent. A chunk whose call failed in transit (time-out, 5xx, a short confirmation)
+    Raises VariantWriteError when a chunk fails (saying how many variants show the new values, as read back; a
+    count is never taken from Shopify's confirmation alone) or when the read-back differs from what was sent. A chunk whose call failed in transit (time-out, 5xx, a short confirmation)
     may still have landed, so it is read back before anything is said: all its variants show the new values -> it
     counts as written and the run goes on; none -> not written; some -> partly; the read-back fails -> UNKNOWN."""
     product_gid = f"gid://shopify/Product/{product_id}"
@@ -512,21 +512,35 @@ async def _write_variants_verified(product_id: int, inputs: List[Dict[str, Any]]
     written = 0
     recovered: List[int] = []
 
-    def stop(n: int, why: str, landed: Optional[int] = 0) -> VariantWriteError:
+    async def stop(n: int, why: str, landed: Optional[int]) -> VariantWriteError:
+        """The failure message. Every count in it comes from a read-back, never from Shopify's confirmation alone:
+        a chunk Shopify confirmed may still have stored nothing, so the chunks before the failed one are read back
+        here too. A read-back that fails makes the answer UNKNOWN."""
         size = len(chunks[n - 1])
+        earlier: Optional[int] = 0
+        parts = []
+        if written:
+            earlier = await _chunk_landed(product_id, inputs[:written])
+            if earlier is None:
+                parts.append(f"chunks 1-{n - 1} ({written} variants): Shopify confirmed them, NOT read back (the "
+                             f"read-back failed): treat as UNKNOWN")
+            else:
+                parts.append(f"chunks 1-{n - 1}: Shopify confirmed {written} variants, the read-back shows {earlier} "
+                             f"of them with the new values")
         if landed is None:
-            head = "UNKNOWN"
-            state = f"whether chunk {n} landed is unknown (its read-back failed too): check the product"
-        elif landed == 0:
-            head = "NOT WRITTEN" if written == 0 else "PARTIALLY WRITTEN"
-            state = f"chunk {n} was read back: none of its {size} variants changed"
+            parts.append(f"whether chunk {n} landed is unknown (its read-back failed too)")
         else:
-            head = "PARTIALLY WRITTEN"
-            state = f"chunk {n} was read back: {landed} of its {size} variants show the new values, {size - landed} do not"
-        done = f"chunks 1-{n - 1} ({written} of {len(inputs)} variants) were written and verified by Shopify; " if written else ""
+            parts.append(f"chunk {n} was read back: {landed} of its {size} variants show the new values, "
+                         f"{size - landed} do not")
+        if earlier is None or landed is None:
+            head, total = "UNKNOWN", "Check the product before relying on it."
+        else:
+            seen = earlier + landed
+            head = "NOT WRITTEN" if seen == 0 else "PARTIALLY WRITTEN"
+            total = f"In all {seen} of {len(inputs)} variants show the new values."
         return VariantWriteError(
-            f"{head}: product {product_id}: {done}chunk {n} of {len(chunks)} ({size} variants) failed: {why}; {state}. "
-            f"Nothing after it was sent.")
+            f"{head}: product {product_id}: chunk {n} of {len(chunks)} ({size} variants) failed: {why}; "
+            f"{'; '.join(parts)}. {total} Nothing after chunk {n} was sent.")
 
     for n, chunk in enumerate(chunks, 1):
         try:
@@ -538,11 +552,12 @@ async def _write_variants_verified(product_id: int, inputs: List[Dict[str, Any]]
                 written += len(chunk)
                 recovered.append(n)
                 continue
-            raise stop(n, str(e)[:300], landed)
+            raise await stop(n, str(e)[:300], landed)
         res = d.get("productVariantsBulkUpdate") or {}
         if res.get("userErrors"):
-            # A userError is Shopify refusing the input: the mutation writes none of the chunk then.
-            raise stop(n, json.dumps(res["userErrors"])[:300], 0)
+            # A userError is Shopify refusing the input; it should write none of the chunk, but the answer still
+            # comes from a read-back, not from that expectation.
+            raise await stop(n, json.dumps(res["userErrors"])[:300], await _chunk_landed(product_id, chunk))
         got = res.get("productVariants")
         if not isinstance(got, list) or len(got) != len(chunk):
             landed = await _chunk_landed(product_id, chunk)
@@ -550,7 +565,7 @@ async def _write_variants_verified(product_id: int, inputs: List[Dict[str, Any]]
                 written += len(chunk)
                 recovered.append(n)
                 continue
-            raise stop(n, f"Shopify confirmed {len(got) if isinstance(got, list) else 'no'} of {len(chunk)} variants", landed)
+            raise await stop(n, f"Shopify confirmed {len(got) if isinstance(got, list) else 'no'} of {len(chunk)} variants", landed)
         written += len(chunk)
 
     try:
