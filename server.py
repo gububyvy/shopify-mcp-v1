@@ -983,16 +983,32 @@ query productFresh($id: ID!) {
     variantsCount { count }
     variants(first: 100) {
       pageInfo { hasNextPage }
-      nodes { id price compareAtPrice sku barcode selectedOptions { name value } }
+      nodes { id price compareAtPrice sku barcode inventoryPolicy image { id } selectedOptions { name value } }
     }
   }
 }
 """
 
+# Seconds to wait before the one extra read when a read-back differs (Shopify can lag a moment behind its own write).
+READ_BACK_RETRY_DELAY = 1.5
+
 # REST product field -> how the fresh read names it (in fresh["fields"]).
 _FRESH_PRODUCT_FIELDS = ("title", "body_html", "vendor", "product_type", "tags", "status", "handle")
 _FRESH_SEO_FIELDS = {"metafields_global_title_tag": "title", "metafields_global_description_tag": "description"}
-_FRESH_VARIANT_FIELDS = ("option1", "option2", "option3", "price", "compare_at_price", "sku", "barcode")
+_FRESH_VARIANT_FIELDS = ("option1", "option2", "option3", "price", "compare_at_price", "sku", "barcode",
+                         "inventory_policy", "image_id")
+
+
+def _handleize(h: Any) -> str:
+    """A handle as Shopify stores it: accents folded, lower case, quotes dropped, every other run of characters that
+    are not letters or digits one dash, no dash at either end."""
+    import re as _re
+    import unicodedata
+    t = unicodedata.normalize("NFKD", str(h or ""))
+    t = "".join(c for c in t if not unicodedata.combining(c)).lower()
+    t = _re.sub(r"[\'\"`\u2019\u2018]", "", t)
+    t = _re.sub(r"[^\w]+|_+", "-", t)
+    return _re.sub(r"-{2,}", "-", t).strip("-")
 
 
 def _num_of(gid: Any) -> Optional[int]:
@@ -1025,7 +1041,11 @@ async def _read_fresh(pid: int) -> Dict[str, Any]:
             continue
         rec: Dict[str, Any] = {"option1": None, "option2": None, "option3": None, "price": n.get("price"),
                                "compare_at_price": n.get("compareAtPrice"), "sku": n.get("sku"),
-                               "barcode": n.get("barcode")}
+                               "barcode": n.get("barcode"),
+                               "inventory_policy": str(n.get("inventoryPolicy") or "").lower() or None,
+                               # None: Shopify gave no image id for the variant (not proof of "no image": a big
+                               # product's live read showed none where REST had one, 7-12-2026).
+                               "image_id": _image_num((n.get("image") or {}).get("id"))}
         for k, so in enumerate(n.get("selectedOptions") or []):
             pos = pos_of.get(str(so.get("name")), k + 1)
             if 1 <= pos <= 3:
@@ -1057,8 +1077,12 @@ def _fresh_equal(key: str, a: Any, b: Any) -> bool:
         return {t.lower() for t in _tag_list(a)} == {t.lower() for t in _tag_list(b)}
     if key in ("price", "compare_at_price"):
         return _money_equal(a, b)
-    if key == "status":
+    if key in ("status", "inventory_policy"):
         return str(a or "").strip().lower() == str(b or "").strip().lower()
+    if key == "handle":
+        return _handleize(a) == _handleize(b)
+    if key == "image_id":
+        return _num_of(a) == _num_of(b)
     return ("" if a is None else str(a).strip()) == ("" if b is None else str(b).strip())
 
 
@@ -1097,9 +1121,24 @@ def _apply_fresh(prod: Dict[str, Any], fresh: Dict[str, Any]) -> List[str]:
             if fv is None:
                 continue
             for k in _FRESH_VARIANT_FIELDS:
+                if k == "image_id" and fv.get(k) is None:
+                    continue  # no image id from GraphQL is no proof: keep REST's
                 if k in v and not _fresh_equal(k, v.get(k), fv.get(k)):
                     v[k] = fv.get(k)
                     moved = True
+        # options[].values from the variants Shopify keeps (REST's list can be as old as its variants).
+        for o in prod.get("options") or []:
+            pos = o.get("position")
+            if not isinstance(pos, int) or not 1 <= pos <= 3 or not isinstance(o.get("values"), list):
+                continue
+            seen: List[Any] = []
+            for fv in fresh["variants"].values():
+                val = fv.get(f"option{pos}")
+                if val is not None and val not in seen:
+                    seen.append(val)
+            if set(seen) != set(o["values"]):
+                o["values"] = [x for x in o["values"] if x in seen] + [x for x in seen if x not in o["values"]]
+                moved = True
         if moved:
             stale.append("variants")
             if rest_ids != set(fresh["variants"]):
@@ -1177,7 +1216,8 @@ async def _verify_sent(pid: int, body: Dict[str, Any], fresh: Optional[Dict[str,
             if k == "id":
                 continue
             name = f"variant {vid} {k}"
-            if k not in _FRESH_VARIANT_FIELDS or (got is None and not fresh["variants_complete"]):
+            if k not in _FRESH_VARIANT_FIELDS or (got is None and not fresh["variants_complete"]) \
+                    or (k == "image_id" and got is not None and got.get("image_id") is None and v is not None):
                 not_read.append(name)
             elif got is None:
                 not_as.append(f"variant {vid} (not on the product)")
@@ -1193,23 +1233,37 @@ async def _read_back_sent_fields(pid: int, body: Dict[str, Any]):
     return as_sent, not_as, not_read
 
 
-async def _built_from_read_back(pid: int, body: Dict[str, Any], put_answer: Dict[str, Any]):
+async def _built_from_read_back(pid: int, body: Dict[str, Any], put_answer: Dict[str, Any], mf_note: str = ""):
     """After a REST PUT that Shopify accepted: the answer, built from a fresh read. Returns (product, None) when every
     field that can be read back shows what was sent, else (None, the error text). REST's own answer (put_answer) only
     lends the structure (variants, images); every product field, option name and variant field in it is replaced by
-    what Shopify keeps."""
-    try:
-        as_sent, not_as, not_read, fresh = await _verify_sent(pid, body)
-    except Exception as e:
+    what Shopify keeps. A read that differs or fails gets ONE more read after READ_BACK_RETRY_DELAY seconds; only what
+    still differs is an error."""
+    err = None
+    result = None
+    for attempt in range(2):
+        if attempt:
+            await asyncio.sleep(READ_BACK_RETRY_DELAY)
+        try:
+            result = await _verify_sent(pid, body)
+            err = None
+        except Exception as e:
+            result, err = None, e
+            continue
+        if not result[1]:
+            break
+    if result is None:
         return None, (f"Error: UNKNOWN: product {pid}: Shopify accepted the write (HTTP 200), but it could not be read "
-                      f"back ({str(e)[:150]}). Shopify's answer to a write is no proof (8-12-2026: answers showed values "
-                      f"Shopify's reads did not). Read the product with shopify_get_product before writing again.")
+                      f"back, twice ({str(err)[:150]}). Shopify's answer to a write is no proof (8-12-2026: answers "
+                      f"showed values Shopify's reads did not). Read the product with shopify_get_product before "
+                      f"writing again.{mf_note}")
+    as_sent, not_as, not_read, fresh = result
     if not_as:
         return None, (f"Error: NOT AS SENT: product {pid}: Shopify accepted the write (HTTP 200), but read back "
-                      f"afterwards these fields do not show what was sent: {'; '.join(not_as[:15])}"
+                      f"afterwards (twice) these fields do not show what was sent: {'; '.join(not_as[:15])}"
                       + (f" (+{len(not_as) - 15} more)" if len(not_as) > 15 else "")
                       + (f". {len(as_sent)} other fields do." if as_sent else ".")
-                      + " Read the product with shopify_get_product before writing again.")
+                      + f" Read the product with shopify_get_product before writing again.{mf_note}")
     prod = dict(put_answer) if isinstance(put_answer, dict) else {"id": pid}
     _apply_fresh(prod, fresh)
     prod["_read_back"] = {"source": "GraphQL, read after the write", "checked": len(as_sent), "differs": [],
@@ -2343,7 +2397,9 @@ async def shopify_update_product(params: UpdateProductInput) -> str:
                 if bad:
                     return f"Error: {bad}"
             # The answer comes from a fresh read after the write, never from REST's echo or from the input.
-            prod, err_ = await _built_from_read_back(params.product_id, product, data.get("product", data))
+            prod, err_ = await _built_from_read_back(params.product_id, product, data.get("product", data),
+                                                     (f" The metafields in this call were set before the product write ({metafields_result['metafields_set']})."
+                     if metafields_result and metafields_result.get("metafields_set") else ""))
             if err_:
                 return err_
             prod["_scheduled"] = {"publishDate": schedule_date, "publicationId": pub_id}
@@ -2364,7 +2420,9 @@ async def shopify_update_product(params: UpdateProductInput) -> str:
                 return f"Error: {bad}"
         # The answer comes from a fresh read after the write, never from REST's echo or from the input
         # (8-12-2026: REST answered and read the old title while the write had landed, and the reverse can happen).
-        result, err_ = await _built_from_read_back(params.product_id, product, data.get("product", data))
+        result, err_ = await _built_from_read_back(params.product_id, product, data.get("product", data),
+                                                   (f" The metafields in this call were set before the product write ({metafields_result['metafields_set']})."
+                     if metafields_result and metafields_result.get("metafields_set") else ""))
         if err_:
             return err_
         if metafields_result:

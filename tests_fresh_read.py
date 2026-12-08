@@ -32,6 +32,8 @@ os.environ.setdefault("SHOPIFY_STORE", "teststore")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import server  # noqa: E402
 
+server.READ_BACK_RETRY_DELAY = 0  # the one extra read, without the wait
+
 PID = 888
 fouten = []
 
@@ -59,7 +61,12 @@ class Shop:
       put_status        (code, msg): the PUT is refused;
       mf_user_errors    metafieldsSet answers userErrors;
       mf_lookup_fails   the metafield definition lookup errors;
-      reformat_body     Shopify keeps the body with line breaks between the tags (same HTML)."""
+      reformat_body     Shopify keeps the body with line breaks between the tags (same HTML);
+      lag_reads         the first n fresh reads after the PUT still show the version from before;
+      image_gql_null    GraphQL gives no image id for the variants (seen live on 7-12 for a big product);
+      image_kept_other  Shopify links variants to image 1 whatever was sent;
+      put_timeout_after the PUT lands, then the answer is lost (timeout).
+    Like Shopify, the store normalises: the handle is handleized, prices are kept as "40.00", tags trimmed."""
 
     def __init__(self, n=6, **f):
         self.f = f
@@ -70,11 +77,12 @@ class Shop:
             "options": [{"id": 18094113685821, "name": "Size", "position": 1}],
             "variants": [{"id": 68386133410109 + i, "option1": s, "option2": None, "option3": None,
                           "price": "39.95", "compare_at_price": "79.95", "sku": f"SKU{i}", "barcode": None,
-                          "inventory_policy": "deny", "inventory_management": None}
+                          "inventory_policy": "deny", "inventory_management": None, "image_id": None}
                          for i, s in enumerate(["XS", "S", "M", "L", "XL", "2XL", "3XL", "4XL"][:n] +
                                                [f"X{k}" for k in range(max(0, n - 8))])],
         }
         self.rest = copy.deepcopy(self.db)
+        self.before = copy.deepcopy(self.db)
         self.puts = []
         self.mf_sets = []
         self.fresh_reads = 0
@@ -103,6 +111,8 @@ class Shop:
             for k in ("title", "body_html", "vendor", "product_type", "status", "handle"):
                 if k in p:
                     new[k] = p[k]
+            if "handle" in p:
+                new["handle"] = server._handleize(p["handle"])  # Shopify handleizes
             if "tags" in p:
                 new["tags"] = [t.strip() for t in str(p["tags"]).split(",") if t.strip()]
             if "metafields_global_title_tag" in p:
@@ -123,6 +133,10 @@ class Shop:
                 for e in p["variants"]:
                     v = by_id[int(e["id"])]
                     for k, val in e.items():
+                        if k in ("price", "compare_at_price") and val is not None:
+                            val = "%.2f" % float(val)  # Shopify keeps "40.00"
+                        if k == "image_id" and self.f.get("image_kept_other"):
+                            val = 1
                         if k != "id":
                             v[k] = val
                     lst.append(v)
@@ -130,15 +144,21 @@ class Shop:
             new["updated"] = "2026-12-08T03:55:00-05:00"
             echo = self._rest_product(new)
             if not self.f.get("echo_not_saved"):
+                self.before = copy.deepcopy(self.db)
                 self.db = new
                 if not self.f.get("stale_rest"):
                     self.rest = copy.deepcopy(new)
+            if self.f.get("put_timeout_after"):
+                raise httpx.ReadTimeout("timed out")
             return {"product": echo}
         raise AssertionError(f"unexpected REST {method} {path}")
 
     # ---------------- GraphQL ----------------
     async def graphql(self, query, variables=None, _retried=False):
         p = self.db
+        if "query productFresh" in query and self.puts and self.f.get("lag_reads", 0) > 0:
+            self.f["lag_reads"] -= 1
+            p = self.before
         opts = [{"id": f"gid://shopify/ProductOption/{o['id']}", "name": o["name"], "position": o["position"]}
                 for o in p["options"]]
 
@@ -158,7 +178,10 @@ class Shop:
                 "variants": {"pageInfo": {"hasNextPage": len(p["variants"]) > 100},
                              "nodes": [{"id": f"gid://shopify/ProductVariant/{v['id']}", "price": v["price"],
                                         "compareAtPrice": v["compare_at_price"], "sku": v["sku"],
-                                        "barcode": v["barcode"], "selectedOptions": sel(v)}
+                                        "barcode": v["barcode"], "inventoryPolicy": v["inventory_policy"].upper(),
+                                        "image": (None if self.f.get("image_gql_null") or not v.get("image_id")
+                                                  else {"id": f"gid://shopify/ProductImage/{v['image_id']}"}),
+                                        "selectedOptions": sel(v)}
                                        for v in p["variants"][:100]]}}}
         if "query variantGuard" in query:
             start = int(variables.get("after") or 0)
@@ -340,6 +363,62 @@ server._graphql = other_format
 g = get()
 check("same data, other formatting: no _rest_stale", "_rest_stale" not in g and g.get("_fresh_check") == "ok",
       json.dumps(g.get("_rest_stale"))[:300])
+
+print("reviewer round (8-12): Shopify's own normalising, a lagging read, images, the timeout path")
+
+# N1. A read that lags once: the one extra read settles it, no error.
+s = Shop(7, lag_reads=1); install(s)
+out = upd(title="New Title")
+check("read lags once: written after the one extra read", as_json(out) is not None and s.fresh_reads >= 2, out[:300])
+# N2. Lags twice: still an error (only one extra read).
+s = Shop(7, lag_reads=2); install(s)
+out = upd(title="New Title")
+check("read lags twice: NOT AS SENT", out.startswith("Error: NOT AS SENT"), out[:300])
+# N3. Handle sent the way a person writes it; Shopify keeps it handleized: no false alarm.
+s = Shop(7); install(s)
+out = upd(handle="Women's Black V-Neck Dress")
+check("handle normalised by Shopify: written", as_json(out) is not None and s.db["handle"] == "womens-black-v-neck-dress", out[:300])
+# N4. A really different handle kept: an error.
+s = Shop(7, echo_not_saved=True); install(s)
+out = upd(handle="totally-new")
+check("handle not kept: error names handle", out.startswith("Error") and "handle" in out, out[:300])
+# N5. Price "40" kept as "40.00", compare-at "80" as "80.00": no false alarm.
+s = Shop(7); install(s)
+out = upd(variants=[{"id": v["id"], "price": "40", "compare_at_price": "80"} for v in s.db["variants"]])
+check("prices normalised by Shopify: written", as_json(out) is not None and s.db["variants"][0]["price"] == "40.00", out[:300])
+# N6. image_id kept: checked, not in not_checked.
+s = Shop(7); install(s)
+out = upd(variants=[{"id": v["id"], "option1": v["option1"], "image_id": 555} for v in s.db["variants"]]); r = as_json(out)
+check("image_id read back and checked", r is not None and not any("image_id" in x for x in r["_read_back"]["not_checked"])
+      and r["_read_back"]["checked"] == 14, out[:300])
+# N7. image_id not kept (another image): an error names it.
+s = Shop(7, image_kept_other=True); install(s)
+out = upd(variants=[{"id": v["id"], "image_id": 555} for v in s.db["variants"]])
+check("image_id not kept: NOT AS SENT names image_id", out.startswith("Error: NOT AS SENT") and "image_id" in out, out[:300])
+# N8. GraphQL gives no image id: not a difference (no proof either way), listed as not checked.
+s = Shop(7, image_gql_null=True); install(s)
+out = upd(variants=[{"id": v["id"], "image_id": 555} for v in s.db["variants"]]); r = as_json(out)
+check("no image id from GraphQL: not an error, listed not_checked", r is not None
+      and any("image_id" in x for x in r["_read_back"]["not_checked"]), out[:300])
+# N9. inventory_policy read back (case-insensitive).
+s = Shop(7); install(s)
+out = upd(variants=[{"id": v["id"], "inventory_policy": "continue"} for v in s.db["variants"]]); r = as_json(out)
+check("inventory_policy checked", r is not None and r["_read_back"]["checked"] == 7 and not r["_read_back"]["not_checked"], out[:300])
+# N10. The push payload (option1 + image_id) lands, then the answer is lost: WRITTEN, not UNKNOWN.
+s = Shop(7, put_timeout_after=True); install(s)
+pl = size_only_payload(s); pl["variants"] = [{"id": v["id"], "option1": v["option1"], "image_id": 555} for v in s.db["variants"]]
+out = upd(**pl)
+check("timeout after landing, push payload: WRITTEN, BUT THE ANSWER WAS LOST", "WRITTEN, BUT THE ANSWER WAS LOST" in out, out[:400])
+# N11. Stale REST with renamed option values: options[].values rebuilt from the fresh variants.
+s = Shop(7, stale_rest=True); install(s)
+upd(variants=[{"id": v["id"], "option1": v["option1"] + "-EU"} for v in s.db["variants"]])
+g = get()
+check("stale REST: options[].values rebuilt from Shopify's variants", sorted(g["options"][0]["values"])
+      == sorted(v["option1"] for v in s.db["variants"]) and "XS" not in g["options"][0]["values"], json.dumps(g["options"])[:300])
+# N12. Metafields set before a write that does not read back: the error says so.
+s = Shop(7, echo_not_saved=True); install(s)
+out = upd(title="New", metafields=[{"namespace": "custom", "key": "x", "value": "1", "type": "number_integer"}])
+check("NOT AS SENT mentions the metafields already set", out.startswith("Error: NOT AS SENT") and "metafields" in out, out[:400])
 
 print("over 100 variants")
 
