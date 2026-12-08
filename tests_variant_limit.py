@@ -68,6 +68,17 @@ class FakeStore:
         raise AssertionError(f"unexpected REST {method} {path}")
 
     async def graphql(self, query, variables=None, _retried=False):
+        if "query productFresh" in query:
+            # The fresh read after a REST write (8-12-2026): what the store keeps.
+            vs = list(self.variants.values())
+            return {"product": {"id": f"gid://shopify/Product/{PID}", "title": self.title, "status": "DRAFT",
+                                "seo": {}, "options": [{"id": "gid://shopify/ProductOption/1", "name": "Size", "position": 1}],
+                                "variantsCount": {"count": len(vs)},
+                                "variants": {"pageInfo": {"hasNextPage": len(vs) > 100},
+                                             "nodes": [{"id": v["id"], "price": v["price"], "compareAtPrice": v["compareAtPrice"],
+                                                        "sku": v["sku"], "barcode": v["barcode"],
+                                                        "selectedOptions": [{"name": "Size", "value": v["option1"]}]}
+                                                       for v in vs[:100]]}}}
         if "query optionGuard" in query:
             return {"product": {"variantsCount": {"count": len(self.variants)},
                                 "options": [{"id": "gid://shopify/ProductOption/1", "name": "Size", "position": 1}]}}

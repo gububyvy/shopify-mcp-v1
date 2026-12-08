@@ -966,61 +966,255 @@ def _put_err_text(err: Exception) -> str:
     return ("the request timed out" if isinstance(err, httpx.TimeoutException) else _error(err))[:200]
 
 
-# Product fields REST shows back and that can be compared to what was sent.
-_READBACK_PRODUCT_FIELDS = {"title", "body_html", "vendor", "product_type", "tags", "status", "handle"}
+# ---------------------------------------------------------------------------
+# FRESH READS (8-12-2026). Shopify's REST product read can serve an OLD version of a product right after a REST PUT:
+# Harlow 79/103, Involts 13/32/46/103/169/299/302/303, Lavirel 21, Rose & Robb 70, Henecke 59/63/64 kept their old
+# title and updated_at in REST GET while GraphQL already showed the new title; REST only caught up after the app wrote
+# the product again. So neither REST's echo of a PUT nor a REST GET is proof of a write. A read-back, and the product
+# fields shopify_get_product returns, come from GraphQL.
+# ---------------------------------------------------------------------------
+
+_PRODUCT_FRESH_QUERY = """
+query productFresh($id: ID!) {
+  product(id: $id) {
+    id title descriptionHtml vendor productType tags status handle updatedAt
+    seo { title description }
+    options { id name position }
+    variantsCount { count }
+    variants(first: 100) {
+      pageInfo { hasNextPage }
+      nodes { id price compareAtPrice sku barcode selectedOptions { name value } }
+    }
+  }
+}
+"""
+
+# REST product field -> how the fresh read names it (in fresh["fields"]).
+_FRESH_PRODUCT_FIELDS = ("title", "body_html", "vendor", "product_type", "tags", "status", "handle")
+_FRESH_SEO_FIELDS = {"metafields_global_title_tag": "title", "metafields_global_description_tag": "description"}
+_FRESH_VARIANT_FIELDS = ("option1", "option2", "option3", "price", "compare_at_price", "sku", "barcode")
 
 
-def _same_value(key: str, sent: Any, got: Any) -> bool:
+def _num_of(gid: Any) -> Optional[int]:
+    t = str(gid or "").rsplit("/", 1)[-1]
+    return int(t) if t.isdigit() else None
+
+
+async def _read_fresh(pid: int) -> Dict[str, Any]:
+    """The product as Shopify keeps it (GraphQL), in REST's field names. Raises when it cannot be read.
+    variants: {id: {option1-3, price, compare_at_price, sku, barcode}} for the first 100; variants_complete tells
+    whether that is every variant."""
+    d = await _graphql(_PRODUCT_FRESH_QUERY, variables={"id": f"gid://shopify/Product/{pid}"})
+    p = d.get("product")
+    if not isinstance(p, dict) or not p.get("id"):
+        raise RuntimeError(f"product {pid} not found through GraphQL")
+    options = []
+    pos_of: Dict[str, int] = {}
+    for o in p.get("options") or []:
+        num = _num_of(o.get("id"))
+        if num is not None:
+            options.append({"id": num, "name": o.get("name"), "position": o.get("position")})
+        if o.get("name") is not None and isinstance(o.get("position"), int):
+            pos_of[str(o["name"])] = o["position"]
+    conn = p.get("variants") or {}
+    nodes = conn.get("nodes") or []
+    variants: Dict[int, Dict[str, Any]] = {}
+    for n in nodes:
+        num = _num_of(n.get("id"))
+        if num is None:
+            continue
+        rec: Dict[str, Any] = {"option1": None, "option2": None, "option3": None, "price": n.get("price"),
+                               "compare_at_price": n.get("compareAtPrice"), "sku": n.get("sku"),
+                               "barcode": n.get("barcode")}
+        for k, so in enumerate(n.get("selectedOptions") or []):
+            pos = pos_of.get(str(so.get("name")), k + 1)
+            if 1 <= pos <= 3:
+                rec[f"option{pos}"] = so.get("value")
+        variants[num] = rec
+    count = (p.get("variantsCount") or {}).get("count")
+    tags = p.get("tags")
+    return {
+        "fields": {"title": p.get("title"), "body_html": p.get("descriptionHtml"), "vendor": p.get("vendor"),
+                   "product_type": p.get("productType"),
+                   "tags": ", ".join(str(t) for t in tags) if isinstance(tags, list) else tags,
+                   "status": str(p.get("status") or "").lower() or None, "handle": p.get("handle")},
+        "updated_at": p.get("updatedAt"),
+        "seo": {"title": (p.get("seo") or {}).get("title"), "description": (p.get("seo") or {}).get("description")},
+        "options": options,
+        "count": count,
+        "variants": variants,
+        "variants_complete": isinstance(count, int) and count == len(variants)
+                             and not (conn.get("pageInfo") or {}).get("hasNextPage"),
+    }
+
+
+def _fresh_equal(key: str, a: Any, b: Any) -> bool:
+    """A sent/REST value and a fresh value: the same for Shopify? (HTML evened out, tags as a set, money to the cent,
+    status without case, text trimmed; empty and None alike.)"""
     if key == "body_html":
-        return _html_equal(sent, got)
+        return _html_equal(a, b)
     if key == "tags":
-        return {t.lower() for t in _tag_list(sent)} == {t.lower() for t in _tag_list(got)}
-    a = "" if sent is None else str(sent).strip()
-    b = "" if got is None else str(got).strip()
-    if a.lower() in ("true", "false") or b.lower() in ("true", "false"):
-        return a.lower() == b.lower()
+        return {t.lower() for t in _tag_list(a)} == {t.lower() for t in _tag_list(b)}
+    if key in ("price", "compare_at_price"):
+        return _money_equal(a, b)
+    if key == "status":
+        return str(a or "").strip().lower() == str(b or "").strip().lower()
+    return ("" if a is None else str(a).strip()) == ("" if b is None else str(b).strip())
+
+
+def _same_instant(a: Any, b: Any) -> bool:
+    from datetime import datetime
     try:
-        from decimal import Decimal
-        return Decimal(a) == Decimal(b)
+        return datetime.fromisoformat(str(a).replace("Z", "+00:00")) == datetime.fromisoformat(str(b).replace("Z", "+00:00"))
     except Exception:
-        return a == b
+        return str(a) == str(b)
 
 
-async def _read_back_sent_fields(pid: int, body: Dict[str, Any]):
-    """Read the product (REST) and compare every field of the PUT body with what it shows.
-    Returns (as_sent, not_as_sent, not_read): field names. Raises when the read fails."""
-    data = await _request("GET", f"products/{pid}.json")
-    prod = data.get("product") or {}
+def _apply_fresh(prod: Dict[str, Any], fresh: Dict[str, Any]) -> List[str]:
+    """Put the fresh values into a REST product dict (in place). Returns the fields where REST was behind."""
+    stale: List[str] = []
+    for k in _FRESH_PRODUCT_FIELDS:
+        if k in fresh["fields"] and (k not in prod or not _fresh_equal(k, prod.get(k), fresh["fields"][k])):
+            if k in prod:
+                stale.append(k)
+            prod[k] = fresh["fields"][k]
+    if fresh.get("updated_at") and not _same_instant(prod.get("updated_at"), fresh["updated_at"]):
+        stale.append("updated_at")
+        prod["updated_at"] = fresh["updated_at"]
+    names = {o["id"]: o["name"] for o in fresh["options"]}
+    for o in prod.get("options") or []:
+        num = _num_of(o.get("id"))
+        if num in names and names[num] != o.get("name"):
+            o["name"] = names[num]
+            if "options" not in stale:
+                stale.append("options")
+    rest_vars = prod.get("variants") or []
+    if isinstance(rest_vars, list) and len(rest_vars) <= REST_VARIANT_LIMIT and fresh["variants_complete"]:
+        rest_ids = {_num_of(v.get("id")) for v in rest_vars}
+        moved = rest_ids != set(fresh["variants"])
+        for v in rest_vars:
+            fv = fresh["variants"].get(_num_of(v.get("id")))
+            if fv is None:
+                continue
+            for k in _FRESH_VARIANT_FIELDS:
+                if k in v and not _fresh_equal(k, v.get(k), fv.get(k)):
+                    v[k] = fv.get(k)
+                    moved = True
+        if moved:
+            stale.append("variants")
+            if rest_ids != set(fresh["variants"]):
+                prod["_variants_stale"] = True
+                prod["_variants_note"] = (f"REST lists other variant ids than Shopify keeps (REST {len(rest_ids)}, "
+                                          f"Shopify {len(fresh['variants'])}): do not plan a write from this list; "
+                                          f"read the product again.")
+    prod["_seo"] = dict(fresh["seo"])
+    return stale
+
+
+async def _freshen_product(prod: Dict[str, Any], pid: int) -> None:
+    """shopify_get_product: cross-check the REST product against a fresh GraphQL read (in place)."""
+    rest_updated = prod.get("updated_at")
+    try:
+        fresh = await _read_fresh(pid)
+    except Exception as e:
+        prod["_fresh_check"] = (f"failed ({str(e)[:150]}): the fields above come from REST alone, which can show an "
+                                f"older version of the product right after a write. Do not use them as a read-back.")
+        return
+    stale = _apply_fresh(prod, fresh)
+    prod["_fresh_check"] = "ok"
+    if stale:
+        prod["_rest_stale"] = {
+            "fields": stale, "rest_updated_at": rest_updated,
+            "note": ("Shopify's REST read returned an older version of this product; the fields listed come from a "
+                     "fresh GraphQL read (what Shopify keeps)."),
+        }
+
+
+async def _verify_sent(pid: int, body: Dict[str, Any], fresh: Optional[Dict[str, Any]] = None):
+    """Compare every field of a product PUT body with a fresh GraphQL read.
+    Returns (as_sent, not_as_sent, not_read, fresh): field names; not_as_sent entries carry what Shopify shows.
+    Raises when the read fails."""
+    if fresh is None:
+        fresh = await _read_fresh(pid)
     as_sent: List[str] = []
     not_as: List[str] = []
     not_read: List[str] = []
+
+    def cmp(name: str, key: str, sent: Any, got: Any) -> None:
+        if _fresh_equal(key, sent, got):
+            as_sent.append(name)
+        else:
+            shown = str(got)[:80] + ("..." if got is not None and len(str(got)) > 80 else "")
+            sent_s = str(sent)[:80] + ("..." if sent is not None and len(str(sent)) > 80 else "")
+            not_as.append(f"{name} (is {shown!r}, sent {sent_s!r})")
+
+    opt_names = {o["id"]: o["name"] for o in fresh["options"]}
     for k, v in body.items():
         if k == "variants":
             continue
-        if k not in _READBACK_PRODUCT_FIELDS or k not in prod:
-            not_read.append(k)
-        elif _same_value(k, v, prod.get(k)):
-            as_sent.append(k)
+        if k in _FRESH_PRODUCT_FIELDS:
+            cmp(k, k, v, fresh["fields"].get(k))
+        elif k in _FRESH_SEO_FIELDS:
+            cmp(k, "seo", v, fresh["seo"].get(_FRESH_SEO_FIELDS[k]))
+        elif k == "options" and isinstance(v, list):
+            for i, o in enumerate(v):
+                num = _num_of(o.get("id")) if isinstance(o, dict) else None
+                if num is None or "name" not in o:
+                    not_read.append(f"options[{i}]")
+                elif num not in opt_names:
+                    not_as.append(f"option {num} (not on the product any more)")
+                else:
+                    cmp(f"option {num} name", "name", o["name"], opt_names[num])
         else:
-            not_as.append(k)
-    shown = {int(v["id"]): v for v in prod.get("variants") or [] if str(v.get("id", "")).isdigit()}
+            not_read.append(k)
     for e in body.get("variants") or []:
-        raw = e.get("id")
+        raw = e.get("id") if isinstance(e, dict) else None
         if raw in (None, ""):
             continue  # new variants: counted by the id check
         vid = int(str(raw).strip())
-        got = shown.get(vid)
+        got = fresh["variants"].get(vid)
         for k, v in e.items():
             if k == "id":
                 continue
             name = f"variant {vid} {k}"
-            if got is None or k not in got:
+            if k not in _FRESH_VARIANT_FIELDS or (got is None and not fresh["variants_complete"]):
                 not_read.append(name)
-            elif _same_value(k, v, got.get(k)):
-                as_sent.append(name)
+            elif got is None:
+                not_as.append(f"variant {vid} (not on the product)")
             else:
-                not_as.append(name)
+                cmp(name, k, v, got.get(k))
+    return as_sent, not_as, not_read, fresh
+
+
+async def _read_back_sent_fields(pid: int, body: Dict[str, Any]):
+    """Read the product fresh (GraphQL, never REST: REST can be stale) and compare every field of the PUT body with
+    what it shows. Returns (as_sent, not_as_sent, not_read): field names. Raises when the read fails."""
+    as_sent, not_as, not_read, _ = await _verify_sent(pid, body)
     return as_sent, not_as, not_read
+
+
+async def _built_from_read_back(pid: int, body: Dict[str, Any], put_answer: Dict[str, Any]):
+    """After a REST PUT that Shopify accepted: the answer, built from a fresh read. Returns (product, None) when every
+    field that can be read back shows what was sent, else (None, the error text). REST's own answer (put_answer) only
+    lends the structure (variants, images); every product field, option name and variant field in it is replaced by
+    what Shopify keeps."""
+    try:
+        as_sent, not_as, not_read, fresh = await _verify_sent(pid, body)
+    except Exception as e:
+        return None, (f"Error: UNKNOWN: product {pid}: Shopify accepted the write (HTTP 200), but it could not be read "
+                      f"back ({str(e)[:150]}). Shopify's answer to a write is no proof (8-12-2026: answers showed values "
+                      f"Shopify's reads did not). Read the product with shopify_get_product before writing again.")
+    if not_as:
+        return None, (f"Error: NOT AS SENT: product {pid}: Shopify accepted the write (HTTP 200), but read back "
+                      f"afterwards these fields do not show what was sent: {'; '.join(not_as[:15])}"
+                      + (f" (+{len(not_as) - 15} more)" if len(not_as) > 15 else "")
+                      + (f". {len(as_sent)} other fields do." if as_sent else ".")
+                      + " Read the product with shopify_get_product before writing again.")
+    prod = dict(put_answer) if isinstance(put_answer, dict) else {"id": pid}
+    _apply_fresh(prod, fresh)
+    prod["_read_back"] = {"source": "GraphQL, read after the write", "checked": len(as_sent), "differs": [],
+                          "not_checked": not_read[:40] + ([f"+{len(not_read) - 40} more"] if len(not_read) > 40 else [])}
+    return prod, None
 
 
 async def _report_failed_put(pid: int, plan: Dict[str, Any], err: Exception,
@@ -1677,6 +1871,10 @@ class GetProductInput(BaseModel):
 async def shopify_get_product(params: GetProductInput) -> str:
     """Retrieve a single product by ID, with ALL its variants and its images.
 
+    The product fields, option names and variant values are cross-checked against a fresh GraphQL read: REST can serve
+    an older version right after a write. Fields where REST was behind come from GraphQL and are named in
+    `_rest_stale`; `_fresh_check` says whether the check ran; `_seo` holds the SEO title and description.
+
     REST lists at most 100 variants. When a product has more, they are all read through GraphQL (paginated) and the
     first 100 are cross-checked against REST's: `_variants_total`, `_variants_truncated: false`, `_variants_source`.
     When that cannot be done, the REST 100 come back flagged `_variants_truncated` (true, or "unknown" when the total
@@ -1738,6 +1936,9 @@ async def shopify_get_product(params: GetProductInput) -> str:
                         f"from this list.")
             else:
                 prod["_variants_total"] = total
+        if isinstance(prod, dict) and prod.get("id"):
+            # REST can serve an older version right after a write (8-12-2026): cross-check against GraphQL.
+            await _freshen_product(prod, params.product_id)
         return _fmt(prod)
     except Exception as e:
         return _error(e)
@@ -1821,6 +2022,10 @@ async def shopify_update_product(params: UpdateProductInput) -> str:
 
     To schedule future publication: pass status='active' + published_at=<future ISO date>.
     This uses GraphQL publishablePublish internally since REST cannot schedule.
+
+    The answer is built from a fresh GraphQL read AFTER the write (`_read_back`), never from REST's echo or from the
+    input: a sent field that does not read back is an error (NOT AS SENT), a read-back that fails is UNKNOWN.
+    `_read_back.not_checked` lists what cannot be read back this way (e.g. image_id, published_at).
     """
     try:
         # A REST product PUT REPLACES the variant list: check the list against the product's real variants BEFORE
@@ -2013,11 +2218,9 @@ async def shopify_update_product(params: UpdateProductInput) -> str:
                                 f"Values not found for shopify.{key}: {missing}"
                             )
                     except Exception as mf_err:
-                        if not metafields_result:
-                            metafields_result = {"metafields_warnings": []}
-                        metafields_result.setdefault("metafields_warnings", []).append(
-                            f"Error resolving shopify.{key}: {str(mf_err)}"
-                        )
+                        # An error from Shopify is an error, not a side note: nothing of the call is written yet.
+                        return (f"Error: NOT WRITTEN: product {params.product_id}: looking up metafield shopify.{key} "
+                                f"failed ({str(mf_err)[:200]}). Nothing in this call was written.")
 
             # Custom metafields (non-shopify namespace or explicit type)
             for mf in custom_mfs:
@@ -2040,12 +2243,18 @@ async def shopify_update_product(params: UpdateProductInput) -> str:
                   }
                 }
                 """
-                gql_data = await _graphql(gql_query, variables={"metafields": gql_metafields})
-                user_errors = gql_data.get("metafieldsSet", {}).get("userErrors", [])
+                try:
+                    gql_data = await _graphql(gql_query, variables={"metafields": gql_metafields})
+                except Exception as mf_err:
+                    return (f"Error: UNKNOWN: product {params.product_id}: writing the metafields errored "
+                            f"({str(mf_err)[:200]}); they may or may not have landed. The product fields in this "
+                            f"call were NOT written. Read the product's metafields before writing again.")
+                user_errors = (gql_data.get("metafieldsSet") or {}).get("userErrors") or []
                 if user_errors:
-                    if not metafields_result:
-                        metafields_result = {}
-                    metafields_result["metafields_errors"] = user_errors
+                    # Shopify refused: an error (it used to be a side note in a success answer).
+                    return (f"Error: METAFIELDS REFUSED: product {params.product_id}: Shopify answered with userErrors: "
+                            f"{json.dumps(user_errors)[:400]}. The product fields in this call were NOT written. "
+                            f"Read the product's metafields before writing again.")
                 else:
                     set_mfs = gql_data.get("metafieldsSet", {}).get("metafields", [])
                     if not metafields_result:
@@ -2122,38 +2331,53 @@ async def shopify_update_product(params: UpdateProductInput) -> str:
             gql_data = await _graphql(mutation, variables={"id": product_gid, "input": [pub_input]})
             gql_result = gql_data.get("publishablePublish", {})
             if gql_result.get("userErrors"):
-                return _error(Exception(f"Schedule errors: {json.dumps(gql_result['userErrors'])}"))
-            # Return the REST product with a scheduled flag
-            prod = data.get("product", data)
-            prod["_scheduled"] = {"publishDate": schedule_date, "publicationId": pub_id}
+                return (f"Error: SCHEDULE REFUSED: product {params.product_id}: the product fields were written (as "
+                        f"draft), but Shopify refused the scheduled publish: {json.dumps(gql_result['userErrors'])[:300]}. "
+                        f"Read the product before writing again.")
             if oplan is not None:
                 rep_, err_ = await _options_replaced_report(params.product_id, oplan)
                 if err_:
                     return err_
-                prod["_options_replaced"] = rep_
             if vplan is not None:
                 bad = await _check_variant_list_after(params.product_id, vplan)
                 if bad:
                     return f"Error: {bad}"
+            # The answer comes from a fresh read after the write, never from REST's echo or from the input.
+            prod, err_ = await _built_from_read_back(params.product_id, product, data.get("product", data))
+            if err_:
+                return err_
+            prod["_scheduled"] = {"publishDate": schedule_date, "publicationId": pub_id}
+            if oplan is not None:
+                prod["_options_replaced"] = rep_
+            if metafields_result:
+                prod["_metafields"] = metafields_result
             return _fmt(prod)
 
-        result = data.get("product", data)
-        if metafields_result:
-            result["_metafields"] = metafields_result
+        rep_ = None
         if oplan is not None:
             rep_, err_ = await _options_replaced_report(params.product_id, oplan)
             if err_:
                 return err_
-            result["_options_replaced"] = rep_
         if vplan is not None:
             bad = await _check_variant_list_after(params.product_id, vplan)
             if bad:
                 return f"Error: {bad}"
+        # The answer comes from a fresh read after the write, never from REST's echo or from the input
+        # (8-12-2026: REST answered and read the old title while the write had landed, and the reverse can happen).
+        result, err_ = await _built_from_read_back(params.product_id, product, data.get("product", data))
+        if err_:
+            return err_
+        if metafields_result:
+            result["_metafields"] = metafields_result
+        if oplan is not None:
+            result["_options_replaced"] = rep_
+        if vplan is not None:
             result["_variants_check"] = {"verified": True, "variants": len(vplan["keep"]) + vplan["new"],
                                          "deleted": len(vplan["delete"]), "created": vplan["new"]}
         return _fmt(result)
     except Exception as e:
-        return _error(e)
+        # Always an error the caller can see as one (a bare "Validation error: ..." read like a message).
+        return f"Error: {_error(e)}"
 
 
 async def _update_over_variant_limit(params: "UpdateProductInput", product: Dict[str, Any],
