@@ -135,6 +135,20 @@ class RestStore:
         raise AssertionError(f"unexpected REST {method} {path}")
 
     async def graphql(self, query, variables=None, _retried=False):
+        if "query productFresh" in query:
+            # The fresh read after a REST write (8-12-2026): what the store keeps.
+            if self.f.get("get_fails_after_put") and self.puts:
+                raise RuntimeError("read timeout")
+            return {"product": {"id": f"gid://shopify/Product/{PID}", "title": self.title, "status": "DRAFT",
+                                "seo": {}, "options": [{"id": f"gid://shopify/ProductOption/{o['id']}", "name": o["name"],
+                                                        "position": o["position"]} for o in self.options],
+                                "variantsCount": {"count": len(self.variants)},
+                                "variants": {"pageInfo": {"hasNextPage": len(self.variants) > 100},
+                                             "nodes": [{"id": f"gid://shopify/ProductVariant/{v['id']}", "price": v["price"],
+                                                        "compareAtPrice": v.get("compare_at_price"), "sku": v.get("sku"),
+                                                        "barcode": v.get("barcode"),
+                                                        "selectedOptions": [{"name": self.options[0]["name"], "value": v["option1"]}]}
+                                                       for v in self.variants[:100]]}}}
         if "query variantGuard" in query:
             self.guard_reads += 1
             if self.f.get("guard_read_fails") or (self.f.get("readback_fails") and self.puts):
