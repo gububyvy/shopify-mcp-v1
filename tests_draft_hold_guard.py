@@ -353,7 +353,9 @@ cases = [
     ("R3 comma between name and (", "gql", (f'mutation {{ productUpdate , (product: {{id: "{G(HELD)}", status: ACTIVE}}) {{ product {{ id }} }} }}',), {}, True),
     ("R3b comment between name and (", "gql", (f'mutation {{ productUpdate # note\n (product: {{id: "{G(HELD)}", status: ACTIVE}}) {{ product {{ id }} }} }}',), {}, True),
     ("R3c alias + newline before (", "gql", (f'mutation {{ x: productChangeStatus\n\n(productId: "{G(HELD)}", status: ACTIVE) {{ product {{ id }} }} }}',), {}, True),
-    ("R3d status under another key in variables (productUpdate input.s)", "gql", ("mutation u($p: ProductUpdateInput!) { productUpdate(product: $p) { product { id } } }",), {"variables": {"p": {"id": G(HELD), "other": {"deep": ["Active"]}}}}, True),
+    # re-review 14-12-2026: a value under another key is not a status (it was over-read before; R3d flipped on purpose)
+    ("R3d 'Active' under another key in variables, held", "gql", ("mutation u($p: ProductUpdateInput!) { productUpdate(product: $p) { product { id } } }",), {"variables": {"p": {"id": G(HELD), "other": {"deep": ["Active"]}}}}, False),
+    ("R3d2 status deep inside the input, held", "gql", ("mutation u($p: ProductUpdateInput!) { productUpdate(product: $p) { product { id } } }",), {"variables": {"p": {"id": G(HELD), "x": {"Status": " Active "}}}}, True),
     ("R3e lower-case 'mutation' keyword", "gql", (f'MUTATION {{ productUpdate(product: {{id: "{G(HELD)}", status: ACTIVE}}) {{ product {{ id }} }} }}',), {}, True),
     ("R3f productUpdate held, title only (no live word)", "gql", ("mutation u($p: ProductUpdateInput!) { productUpdate(product: $p) { product { id } } }",), {"variables": {"p": {"id": G(HELD), "title": "Inactive look"}}}, False),
     ("R4 REST published: 1, held", "rest", ("PUT", f"products/{HELD}.json"), {"body": {"product": {"published": 1}}}, True),
@@ -367,6 +369,21 @@ cases = [
     ("R5c REST products/{id} without .json, status active, held", "rest", ("PUT", f"products/{HELD}"), {"body": {"product": {"status": "active"}}}, True),
     ("R5d REST POST graphql.json carrying productChangeStatus ACTIVE, held", "rest", ("POST", "graphql.json"), {"body": {"query": "mutation c($id: ID!) { productChangeStatus(productId: $id, status: ACTIVE) { product { id } } }", "variables": {"id": G(HELD)}}}, True),
     ("R5e REST params status active, NOT held", "rest", ("PUT", f"products/{FREE}.json"), {"params": {"status": "active"}, "body": {"product": {"title": "x"}}}, False),
+    # re-review 14-12-2026 (low 2): "active" as a tag, title, vendor or metafield value is not a status
+    ("N1 tags ['active'], held", "gql", ("mutation u($p: ProductUpdateInput!) { productUpdate(product: $p) { product { id } } }",), {"variables": {"p": {"id": G(HELD), "tags": ["active", "summer"]}}}, False),
+    ("N2 title 'Active', held", "gql", ("mutation u($p: ProductUpdateInput!) { productUpdate(product: $p) { product { id } } }",), {"variables": {"p": {"id": G(HELD), "title": "Active"}}}, False),
+    ("N3 vendor 'ACTIVE', held", "gql", ("mutation u($p: ProductUpdateInput!) { productUpdate(product: $p) { product { id } } }",), {"variables": {"p": {"id": G(HELD), "vendor": "ACTIVE"}}}, False),
+    ("N4 metafield value 'active' (key 'status'), held", "gql", ("mutation u($p: ProductUpdateInput!) { productUpdate(product: $p) { product { id } } }",), {"variables": {"p": {"id": G(HELD), "metafields": [{"namespace": "c", "key": "status", "type": "single_line_text_field", "value": "active"}]}}}, False),
+    ("N5 productSet big product: variant option 'Active', status DRAFT, held", "gql", ("mutation s($i: ProductSetInput!) { productSet(input: $i) { product { id } } }",), {"variables": {"i": {"id": G(HELD), "status": "DRAFT", "variants": [{"optionValues": [{"optionName": "Fit", "name": "Active"}]}]}}}, False),
+    ("N6 inline string literal title \"ACTIVE\", held", "gql", (f'mutation {{ productUpdate(product: {{id: "{G(HELD)}", title: "ACTIVE wear"}}) {{ product {{ id }} }} }}',), {}, False),
+    ("N7 block string description with ACTIVE, held", "gql", (f'mutation {{ productUpdate(product: {{id: "{G(HELD)}", descriptionHtml: """status: ACTIVE"""}}) {{ product {{ id }} }} }}',), {}, False),
+    ("N8 comment saying ACTIVE, status DRAFT, held", "gql", (f'mutation {{ productUpdate(product: {{id: "{G(HELD)}", status: DRAFT}}) # was ACTIVE\n {{ product {{ id }} }} }}',), {}, False),
+    ("N9 escaped quote in a literal then inline ACTIVE, held", "gql", (f'mutation {{ productUpdate(product: {{id: "{G(HELD)}", title: "a \\"b\\" c", status: ACTIVE}}) {{ product {{ id }} }} }}',), {}, True),
+    ("N10 status referenced through a variable named t: {t: 'active'}, held", "gql", ("mutation u($id: ID!, $t: ProductStatus!) { productUpdate(product: {id: $id, status: $t}) { product { id } } }",), {"variables": {"id": G(HELD), "t": "active"}}, True),
+    ("N11 newStatus through a variable {n: 'ACTIVE'} on productDuplicate, held", "gql", ("mutation d($id: ID!, $n: ProductStatus) { productDuplicate(productId: $id, newTitle: \"c\", newStatus: $n) { newProduct { id } } }",), {"variables": {"id": G(HELD), "n": "ACTIVE"}}, True),
+    ("N12 newStatus variable DRAFT, title 'Active copy', held", "gql", ("mutation d($id: ID!, $n: ProductStatus, $t: String!) { productDuplicate(productId: $id, newTitle: $t, newStatus: $n) { newProduct { id } } }",), {"variables": {"id": G(HELD), "n": "DRAFT", "t": "Active"}}, False),
+    ("N13 status variable referenced after a comment, held", "gql", ("mutation c($id: ID!, $s: ProductStatus!) { productChangeStatus(productId: $id, status: # set it\n $s) { product { id } } }",), {"variables": {"id": G(HELD), "s": "ACTIVE"}}, True),
+    ("N14 a string literal that hides a closing quote trick, inline UNLISTED after it, held", "gql", (f'mutation {{ productUpdate(product: {{id: "{G(HELD)}", title: "x # y", status: UNLISTED}}) {{ product {{ id }} }} }}',), {}, True),
 ]
 for name, kind, args, kw, refused in cases:
     fresh()

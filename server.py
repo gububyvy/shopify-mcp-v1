@@ -493,6 +493,9 @@ _NOT_PUBLISHED = {"", "false", "0", "null", "none"}
 _BULK_LIVE = _re_hold.compile(r"\b(productUpdate|productSet|productCreate|productChangeStatus|productDuplicate|"
                               r"publishablePublish|publishablePublishToCurrentChannel|productPublish|publicationUpdate)\b")
 _INLINE_NEW_STATUS = _re_hold.compile(r"\bnewStatus\s*:\s*([A-Za-z_]+)", _re_hold.IGNORECASE)
+# A variable passed as a status: `status: $s`, `newStatus: $n` (read on the query with its strings and comments removed).
+_STATUS_VAR_REF = _re_hold.compile(r"\b(?:status|newStatus)\s*:\s*\$([A-Za-z_][A-Za-z0-9_]*)", _re_hold.IGNORECASE)
+_STATUS_KEYS = {"status", "newstatus"}
 
 
 class DraftHoldRefused(RuntimeError):
@@ -656,6 +659,49 @@ def _strings(v: Any, out: list, seen: Optional[set] = None) -> list:
     return out
 
 
+def _gql_code_only(q: str) -> str:
+    """The query with its string literals ("...", \"\"\"...\"\"\") and comments (# to the end of the line) blanked: what is
+    left is GraphQL code, where a status is an enum word (an inline value or a variable's default). A title, a
+    description or a comment that says ACTIVE is not a status (re-review 14-12-2026)."""
+    out: list = []
+    i, n = 0, len(q)
+    while i < n:
+        c = q[i]
+        if q.startswith('"""', i):
+            j = i + 3
+            while j < n and not q.startswith('"""', j):
+                j += 2 if q[j] == "\\" else 1
+            i = j + 3
+            out.append(" ")
+        elif c == '"':
+            j = i + 1
+            while j < n and q[j] != '"' and q[j] != "\n":
+                j += 2 if q[j] == "\\" else 1
+            i = j + 1
+            out.append(" ")
+        elif c == "#":
+            j = q.find("\n", i)
+            i = n if j < 0 else j
+            out.append(" ")
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+def _status_live_in_variables(code: str, variables: Any) -> bool:
+    """A live status in the variables: any string under a key named status / newStatus (any depth, any case), or a
+    variable the query passes as a status (`status: $s`). Any other value (a tag, a title, a vendor, a metafield or
+    option value) is not a status, whatever it says."""
+    if _any_live_string(_keys_with(variables, _STATUS_KEYS, [])):
+        return True
+    if isinstance(variables, dict):
+        for name in _STATUS_VAR_REF.findall(code):
+            if name in variables and _any_live_string(variables[name]):
+                return True
+    return False
+
+
 def _any_live_string(v: Any) -> bool:
     """Any string value anywhere in v equal to active / unlisted, whatever key it sits under."""
     return any(x.strip().upper() in _LIVE_STATUSES for x in _strings(v, []))
@@ -728,16 +774,18 @@ def _keys_with(v: Any, names: set, out: list, seen: Optional[set] = None) -> lis
 
 def _graphql_live_targets(query: str, variables: Any) -> "tuple[set, bool]":
     """Which products a GraphQL mutation makes live, and whether it makes live a product it does not name by id.
-    Over-reads on purpose (a wrong match only refuses, and only a held product or a shop with holds): a product
-    mutation is live when ACTIVE/UNLISTED appears anywhere in the query text (any case: an inline value, a variable's
-    default) or any string anywhere in the variables equals active/unlisted, whatever its key. Every Product id in the
-    query or the variables counts."""
+    A product mutation is live when ACTIVE/UNLISTED appears in the query's code (strings and comments removed, any
+    case: an inline value, a variable's default), or a status value in the variables is active/unlisted (a key named
+    status / newStatus at any depth, or a variable the query passes as `status: $s` / `newStatus: $n`). A tag, title,
+    vendor, metafield or option value that says "active" is not a status (re-review 14-12-2026). Every Product id in
+    the query or the variables counts."""
     q = str(query or "")
     if not _re_hold.search(r"\bmutation\b", q, _re_hold.IGNORECASE):
         return set(), False
     var_text = json.dumps(variables, default=str) if variables else ""
     ids = set(_PRODUCT_GID.findall(q)) | set(_PRODUCT_GID.findall(var_text))
-    live_value = bool(_LIVE_WORD.search(q)) or _any_live_string(variables)
+    code = _gql_code_only(q)
+    live_value = bool(_LIVE_WORD.search(code)) or _status_live_in_variables(code, variables)
     live = False
     creates_only = False
     if _PUBLISH_FIELDS.search(q):
@@ -745,7 +793,7 @@ def _graphql_live_targets(query: str, variables: Any) -> "tuple[set, bool]":
     if _PUBLICATION_UPDATE.search(q) and (_re_hold.search(r"publishablesToAdd", q, _re_hold.IGNORECASE)
                                           or _keys_with(variables, {"publishablestoadd"}, [])):
         live = True
-    if _STATUS_FIELDS.search(q) and live_value:
+    if _STATUS_FIELDS.search(code) and live_value:
         live = True
         # A create (productCreate, or productSet with neither a product id nor an identifier): a new product.
         names = set(m.group(1) for m in _STATUS_FIELDS.finditer(q))
@@ -755,7 +803,9 @@ def _graphql_live_targets(query: str, variables: Any) -> "tuple[set, bool]":
             creates_only = True
     if _DUPLICATE_FIELD.search(q):
         ns = [str(x).strip().upper() for x in _keys_with(variables, {"newstatus"}, []) if isinstance(x, str)]
-        ns += [m.group(1).upper() for m in _INLINE_NEW_STATUS.finditer(q)]
+        ns += [m.group(1).upper() for m in _INLINE_NEW_STATUS.finditer(code)]
+        ns += [str(variables[v]).strip().upper() for v in _re_hold.findall(r"\bnewStatus\s*:\s*\$([A-Za-z_][A-Za-z0-9_]*)", code, _re_hold.IGNORECASE)
+               if isinstance(variables, dict) and isinstance(variables.get(v), str)]
         if live_value or not ns or any(x not in ("DRAFT", "ARCHIVED") for x in ns):
             live = True
             creates_only = False
