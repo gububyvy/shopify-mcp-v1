@@ -21,6 +21,8 @@ import sys
 import httpx
 
 os.environ.setdefault("SHOPIFY_STORE", "teststore")
+# These probes schedule products; the hold as draft check has its own probes (tests_draft_hold_guard.py).
+os.environ.setdefault("ETO_DRAFT_HOLD_CHECK", "off")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import server  # noqa: E402
 

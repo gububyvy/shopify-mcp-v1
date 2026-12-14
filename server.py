@@ -203,6 +203,11 @@ async def _request(
             "Set it before starting the server."
         )
 
+    # Hold as draft: a write that makes a held product live is never sent (see HOLD AS DRAFT below).
+    live_ids, live_unknown = _rest_live_targets(method, path, body)
+    if live_ids or live_unknown:
+        await _refuse_if_held(live_ids, live_unknown)
+
     url = f"{_base_url()}/{path}"
     MAX_429_RETRIES = 5
 
@@ -248,6 +253,11 @@ async def _graphql(
     """GraphQL helper — for APIs only available via Shopify GraphQL Admin API (e.g. menus)."""
     if not SHOPIFY_STORE:
         raise RuntimeError("Missing SHOPIFY_STORE environment variable.")
+
+    # Hold as draft: a mutation that makes a held product live is never sent (see HOLD AS DRAFT below).
+    live_ids, live_unknown = _graphql_live_targets(query, variables)
+    if live_ids or live_unknown:
+        await _refuse_if_held(live_ids, live_unknown)
 
     url = f"{_base_url()}/graphql.json"
     payload: Dict[str, Any] = {"query": query}
@@ -327,6 +337,300 @@ def _error(e: Exception) -> str:
 
 def _fmt(data: Any) -> str:
     return json.dumps(data, indent=2, default=str)
+
+
+# ---------------------------------------------------------------------------
+# HOLD AS DRAFT (EcomTakeover, owner 13-12-2026: "Andere routes waarlangs een draft live kan gaan ook dichtzetten")
+#
+# A person can hold a draft product in the EcomTakeover app ("Hold as draft"): nothing may set it ACTIVE (or UNLISTED)
+# or publish it to a sales channel until a person releases the hold in the app. The app refuses that in its own
+# Shopify transport; this server talks to Shopify directly, so it asks the app itself.
+#
+# THE RULE. Before any write that can make a product live, this server reads the shop's open holds from the app
+# (GET {ETO_APP_URL}/api/products/draft-holds/by-shop?shop=<SHOPIFY_STORE>, header X-Agent-Key: ETO_AGENT_KEY, the
+# owner's read-only key). The proof of a hold is the product's own Shopify id in that list; nothing else holds.
+#   - held: that write is refused (HELD_SENTENCE); nothing of it is sent.
+#   - the list cannot be read (no key, the app down or slow, 401/403/5xx, a shop the key's account does not have, an
+#     incomplete or malformed answer): ONLY writes that can make a product live are refused (fail closed). Every
+#     other write (title, description, tags, prices, variants, images, SEO, status draft, status archived) never asks
+#     the app and keeps working.
+#   - a live-making write that does not name its product by id (productSet by handle, a bulk operation): refused when
+#     the shop has any hold, or when the list cannot be read.
+#   - a NEW product (REST POST products.json, productCreate, productSet without id): allowed, it cannot be held yet.
+#   - bulk tools judge per product: the held ones are refused and listed (held_as_draft), the others go ahead.
+# Asked in two places: the tools that make products live check first (a clean "NOT WRITTEN" before anything is sent),
+# and _request / _graphql judge every request themselves (the floor: a path nobody listed is caught too).
+# A good read is reused for HOLD_CACHE_SECONDS (<= 60 s), a failed one is remembered HOLD_FAIL_SECONDS and never as a
+# pass. The key is never logged or put in an answer. ETO_DRAFT_HOLD_CHECK=off turns the check off for this one
+# service (only for a store that is not in EcomTakeover at all); it is logged at start.
+# ---------------------------------------------------------------------------
+
+import re as _re_hold
+
+ETO_APP_URL_DEFAULT = "https://www.ecomtakeover.com"
+HOLD_CACHE_SECONDS = 30.0
+HOLD_FAIL_SECONDS = 5.0
+HOLD_READ_TIMEOUT = 8.0
+HOLD_PATH = "/api/products/draft-holds/by-shop"
+
+HELD_SENTENCE = "Held as draft in EcomTakeover: release the hold there first"
+UNREADABLE_SENTENCE = "Not made live: the EcomTakeover hold as draft could not be checked"
+NO_ID_SENTENCE = ("This store has products held as draft in EcomTakeover, and this write does not name the product by "
+                  "its id, so it was not sent. Name the product by its id, or release the holds in EcomTakeover first")
+OTHER_WRITES_WORK = "Titles, descriptions, tags, prices, draft and archive still work; only making products live waits."
+
+_LIVE_STATUSES = {"ACTIVE", "UNLISTED"}
+_PRODUCT_GID = _re_hold.compile(r"gid://shopify/Product/(\d{1,20})")
+_STATUS_FIELDS = _re_hold.compile(r"\b(productUpdate|productSet|productCreate|productChangeStatus)\s*\(")
+_PUBLISH_FIELDS = _re_hold.compile(r"\b(publishablePublish|publishablePublishToCurrentChannel|productPublish)\s*\(")
+_DUPLICATE_FIELD = _re_hold.compile(r"\bproductDuplicate\s*\(")
+_PUBLICATION_UPDATE = _re_hold.compile(r"\bpublicationUpdate\s*\(")
+_BULK_FIELD = _re_hold.compile(r"\bbulkOperationRunMutation\s*\(")
+_BULK_LIVE = _re_hold.compile(r"\b(productUpdate|productSet|productCreate|productChangeStatus|productDuplicate|"
+                              r"publishablePublish|publishablePublishToCurrentChannel|productPublish|publicationUpdate)\b")
+_INLINE_LIVE = _re_hold.compile(r"\bstatus\s*:\s*(ACTIVE|UNLISTED)\b")
+_INLINE_NEW_STATUS = _re_hold.compile(r"\bnewStatus\s*:\s*([A-Z_]+)")
+
+
+class DraftHoldRefused(RuntimeError):
+    """A write that would make a product live was not sent: the product is held as draft, or the hold could not be
+    checked. Its message is the whole answer (the _error helper passes a RuntimeError's text through)."""
+
+
+class _HoldUnreadable(Exception):
+    """The hold list could not be read; the text says why (never the key)."""
+
+
+_hold_cache: Dict[str, Any] = {"held": None, "at": 0.0, "error": None, "err_at": 0.0}
+_hold_lock: Optional[asyncio.Lock] = None
+
+
+def _hold_check_on() -> bool:
+    return os.environ.get("ETO_DRAFT_HOLD_CHECK", "on").strip().lower() not in ("off", "0", "false", "no")
+
+
+def _shop_host() -> str:
+    s = (SHOPIFY_STORE or "").strip().lower()
+    s = _re_hold.sub(r"^https?://", "", s).split("/")[0]
+    return s if "." in s else (f"{s}.myshopify.com" if s else "")
+
+
+def _digits(v: Any) -> Optional[str]:
+    s = str(v if v is not None else "").strip()
+    m = _re_hold.fullmatch(r"gid://shopify/Product/(\d{1,20})", s)
+    if m:
+        return m.group(1)
+    return s if _re_hold.fullmatch(r"\d{1,20}", s) else None
+
+
+async def _fetch_hold_list() -> frozenset:
+    """The shop's open holds as the app answers them (product ids). Raises _HoldUnreadable with the reason."""
+    key = os.environ.get("ETO_AGENT_KEY", "").strip()
+    url = (os.environ.get("ETO_APP_URL", "").strip() or ETO_APP_URL_DEFAULT).rstrip("/")
+    if not key:
+        raise _HoldUnreadable("ETO_AGENT_KEY is not set on this MCP server")
+    host = _shop_host()
+    if not host:
+        raise _HoldUnreadable("SHOPIFY_STORE is not set")
+    try:
+        async with httpx.AsyncClient() as client:
+            resp = await client.get(f"{url}{HOLD_PATH}", params={"shop": host},
+                                    headers={"X-Agent-Key": key, "Accept": "application/json"},
+                                    timeout=HOLD_READ_TIMEOUT)
+    except httpx.TimeoutException:
+        raise _HoldUnreadable("the app did not answer in time")
+    except Exception as e:
+        raise _HoldUnreadable(f"the app could not be reached ({type(e).__name__})")
+    if resp.status_code == 401:
+        raise _HoldUnreadable("the app refused ETO_AGENT_KEY (expired or revoked: make a new read key in the app)")
+    if resp.status_code == 403:
+        raise _HoldUnreadable("the app refused the read for this store (the key's account may not read its holds)")
+    if resp.status_code != 200:
+        raise _HoldUnreadable(f"the app answered HTTP {resp.status_code}")
+    try:
+        data = resp.json()
+    except Exception:
+        raise _HoldUnreadable("the app's answer was not JSON")
+    if not isinstance(data, dict):
+        raise _HoldUnreadable("the app's answer was not a hold list")
+    if data.get("storeFound") is not True:
+        raise _HoldUnreadable(f"{host} is not a store of the EcomTakeover account behind ETO_AGENT_KEY")
+    if str(data.get("shop") or "").lower() != host:
+        raise _HoldUnreadable("the app answered for another shop")
+    if data.get("complete") is not True:
+        raise _HoldUnreadable("the app's hold list was not complete")
+    held = data.get("held")
+    if not isinstance(held, list) or not all(isinstance(x, str) and _re_hold.fullmatch(r"\d{1,20}", x) for x in held):
+        raise _HoldUnreadable("the app's hold list was malformed")
+    return frozenset(held)
+
+
+async def _held_now() -> frozenset:
+    """The open holds, from the cache when a good read is younger than HOLD_CACHE_SECONDS. One read at a time (a bulk
+    call of 100 products asks once). Raises _HoldUnreadable; a failure is never kept as a pass."""
+    global _hold_lock
+    c = _hold_cache
+
+    def cached() -> Optional[frozenset]:
+        now = time.monotonic()
+        if c["held"] is not None and now - c["at"] < HOLD_CACHE_SECONDS:
+            return c["held"]
+        if c["error"] and now - c["err_at"] < HOLD_FAIL_SECONDS:
+            raise _HoldUnreadable(c["error"])
+        return None
+
+    hit = cached()
+    if hit is not None:
+        return hit
+    if _hold_lock is None:
+        _hold_lock = asyncio.Lock()
+    async with _hold_lock:
+        hit = cached()
+        if hit is not None:
+            return hit
+        try:
+            held = await _fetch_hold_list()
+        except _HoldUnreadable as e:
+            c.update(held=None, error=str(e), err_at=time.monotonic())
+            logger.warning(f"Draft-hold check: list not readable: {e}")
+            raise
+        except Exception as e:  # anything unforeseen is a failed read, never a pass
+            why = f"the hold list could not be read ({type(e).__name__})"
+            c.update(held=None, error=why, err_at=time.monotonic())
+            logger.warning(f"Draft-hold check: {why}")
+            raise _HoldUnreadable(why)
+        c.update(held=held, at=time.monotonic(), error=None)
+        return held
+
+
+async def _refuse_if_held(product_ids: Any, unknown_target: bool = False) -> None:
+    """Raise DraftHoldRefused when a write that makes these products live may not be sent."""
+    ids = {d for d in (_digits(x) for x in (product_ids or [])) if d}
+    if not ids and not unknown_target:
+        return
+    if not _hold_check_on():
+        return
+    try:
+        held = await _held_now()
+    except _HoldUnreadable as e:
+        raise DraftHoldRefused(f"{UNREADABLE_SENTENCE} ({e}). Nothing in this write was sent. {OTHER_WRITES_WORK}")
+    if unknown_target and held:
+        raise DraftHoldRefused(f"{NO_ID_SENTENCE}.")
+    hit = sorted(ids & held, key=int)
+    if hit:
+        raise DraftHoldRefused(f"{HELD_SENTENCE}: product {', '.join(hit)} was not made live "
+                               f"(nothing in this write was sent).")
+
+
+async def _hold_refusal(product_ids: Any) -> Optional[str]:
+    """For a tool's own check before it writes: the refusal text, or None when the write may go."""
+    try:
+        await _refuse_if_held(product_ids)
+    except DraftHoldRefused as e:
+        return str(e)
+    return None
+
+
+def _rest_live_targets(method: str, path: str, body: Any) -> "tuple[set, bool]":
+    """Which products a REST request makes live: PUT products/{id}.json with status active/unlisted, published true
+    or a published_at; PUT/POST product_listings/{id}.json (a channel publish). A create (POST products.json) makes a
+    new product, which cannot be held. Everything else: none."""
+    m = str(method or "").upper()
+    p = str(path or "").strip("/").split("?")[0]
+    if m not in ("PUT", "POST"):
+        return set(), False
+    listing = _re_hold.fullmatch(r"product_listings/(\d{1,20})\.json", p)
+    if listing:
+        return {listing.group(1)}, False
+    upd = _re_hold.fullmatch(r"products/(\d{1,20})\.json", p)
+    if not upd or m != "PUT":
+        return set(), False
+    for part in ((body or {}).get("product") if isinstance(body, dict) else None, body):
+        if not isinstance(part, dict):
+            continue
+        status = str(part.get("status") or "").strip().upper()
+        published = part.get("published")
+        pub_at = part.get("published_at")
+        if (status in _LIVE_STATUSES or published is True or str(published).strip().lower() == "true"
+                or (pub_at is not None and str(pub_at).strip() not in ("", "None", "null", "false", "False"))):
+            return {upd.group(1)}, False
+    return set(), False
+
+
+def _keys_with(v: Any, names: set, out: list, seen: Optional[set] = None) -> list:
+    """Every value under a key named in `names` (any depth, case-insensitive)."""
+    seen = seen if seen is not None else set()
+    if isinstance(v, (dict, list)):
+        if id(v) in seen:
+            return out
+        seen.add(id(v))
+    if isinstance(v, dict):
+        for k, x in v.items():
+            if str(k).lower() in names:
+                out.append(x)
+            _keys_with(x, names, out, seen)
+    elif isinstance(v, list):
+        for x in v:
+            _keys_with(x, names, out, seen)
+    return out
+
+
+def _graphql_live_targets(query: str, variables: Any) -> "tuple[set, bool]":
+    """Which products a GraphQL mutation makes live, and whether it makes live a product it does not name by id.
+    Over-reads on purpose: every Product id in a live-making mutation counts (a wrong match only refuses)."""
+    q = str(query or "")
+    if not _re_hold.search(r"\bmutation\b", q):
+        return set(), False
+    var_text = json.dumps(variables, default=str) if variables else ""
+    ids = set(_PRODUCT_GID.findall(q)) | set(_PRODUCT_GID.findall(var_text))
+    live = False
+    creates_only = False
+    if _PUBLISH_FIELDS.search(q):
+        live = True
+    if _PUBLICATION_UPDATE.search(q) and ("publishablesToAdd" in q or _keys_with(variables, {"publishablestoadd"}, [])):
+        live = True
+    if _STATUS_FIELDS.search(q):
+        statuses = [str(x).strip().upper() for x in _keys_with(variables, {"status"}, []) if isinstance(x, str)]
+        if _INLINE_LIVE.search(q) or any(s in _LIVE_STATUSES for s in statuses):
+            live = True
+            # A create (productCreate, or productSet with neither a product id nor an identifier): a new product.
+            names = set(m.group(1) for m in _STATUS_FIELDS.finditer(q))
+            has_identifier = "identifier" in q or bool(_keys_with(variables, {"identifier"}, []))
+            if not ids and not has_identifier and names <= {"productCreate", "productSet"}:
+                creates_only = True
+    if _DUPLICATE_FIELD.search(q):
+        ns = [str(x).strip().upper() for x in _keys_with(variables, {"newstatus"}, []) if isinstance(x, str)]
+        ns += [m.group(1) for m in _INLINE_NEW_STATUS.finditer(q)]
+        if not ns or any(s not in ("DRAFT", "ARCHIVED") for s in ns):
+            live = True
+    unknown = False
+    if _BULK_FIELD.search(q) and (_BULK_LIVE.search(var_text) or _BULK_LIVE.search(_BULK_FIELD.split(q, 1)[-1])):
+        live, unknown, creates_only = True, True, False
+    if not live or creates_only:
+        return set(), False
+    if not ids and _STATUS_FIELDS.search(q) and not unknown:
+        # A live status for a product named some other way (productSet identifier: {handle}): unknown.
+        unknown = True
+    return ids, unknown
+
+
+def _makes_live(status: Any, published_at: Any) -> bool:
+    """A tool's own question: does this status / publish date make the product live?"""
+    return (str(status or "").strip().upper() in _LIVE_STATUSES
+            or (published_at is not None and str(published_at).strip() != ""))
+
+
+def _hold_summary(failed: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """A bulk result's lists: every product refused because it is held, and every one not made live because the
+    hold could not be checked (complete, not cut at 20 like errors)."""
+    held = [r["product_id"] for r in failed if str(r.get("error", "")).startswith(HELD_SENTENCE)]
+    unchecked = [r["product_id"] for r in failed if str(r.get("error", "")).startswith(UNREADABLE_SENTENCE)]
+    out: Dict[str, Any] = {}
+    if held:
+        out["held_as_draft"] = held
+    if unchecked:
+        out["hold_not_checked"] = unchecked
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1986,6 +2290,11 @@ async def shopify_update_product(params: UpdateProductInput) -> str:
     `_read_back.not_checked` lists what cannot be read back this way (e.g. image_id, published_at).
     """
     try:
+        # Hold as draft: a status that makes the product live, or a publish date, is checked before anything is sent.
+        if _makes_live(params.status, params.published_at):
+            why = await _hold_refusal([params.product_id])
+            if why:
+                return f"Error: NOT WRITTEN: product {params.product_id}: {why}"
         # A REST product PUT REPLACES the variant list: check the list against the product's real variants BEFORE
         # anything is written (metafields included). Iris incident 7-12-2026: 104 variants read as 100, 4 deleted.
         vplan = None
@@ -2680,6 +2989,10 @@ async def shopify_bulk_edit_products(params: BulkEditProductsInput) -> str:
 
     Example — set 50 products to draft:
       edits=[{"product_id": 111, "status": "draft"}, {"product_id": 222, "status": "draft"}, ...]
+
+    An edit that sets status active of a product held as draft in EcomTakeover is refused whole (nothing
+    sent for that product, listed in held_as_draft); the other edits go ahead. Draft, archive and every
+    other field never ask about holds.
     """
     SCALAR = ["title", "body_html", "vendor", "product_type", "tags", "status", "handle",
               "metafields_global_title_tag", "metafields_global_description_tag"]
@@ -2688,6 +3001,11 @@ async def shopify_bulk_edit_products(params: BulkEditProductsInput) -> str:
     async def apply_one(item: BulkProductEditItem) -> Dict[str, Any]:
         async with sem:
             try:
+                # Hold as draft: this product's edit is refused whole (nothing sent) when it would make it live.
+                if _makes_live(item.status, None):
+                    why = await _hold_refusal([item.product_id])
+                    if why:
+                        return {"product_id": item.product_id, "ok": False, "written": False, "error": why}
                 product: Dict[str, Any] = {}
                 for f in SCALAR:
                     v = getattr(item, f)
@@ -2734,6 +3052,7 @@ async def shopify_bulk_edit_products(params: BulkEditProductsInput) -> str:
         "succeeded": len(results) - len(failed),
         "failed": len(failed),
         "errors": failed[:20],
+        **_hold_summary(failed),
     })
 
 
@@ -2791,8 +3110,12 @@ async def shopify_schedule_product(params: ScheduleProductInput) -> str:
     To schedule: provide a future publish_date (ISO 8601). The product will auto-publish at that time.
     To publish now: omit publish_date.
     Product status must be 'active' (not 'draft') — set via shopify_update_product first if needed.
+    A product held as draft in EcomTakeover is refused (nothing sent): release the hold in the app first.
     """
     try:
+        why = await _hold_refusal([params.product_id])
+        if why:
+            return f"Error: NOT WRITTEN: product {params.product_id}: {why}"
         pub_input: Dict[str, Any] = {"publicationId": params.publication_id}
         if params.publish_date is not None:
             pub_input["publishDate"] = params.publish_date
@@ -2851,6 +3174,9 @@ async def shopify_bulk_publish_products(params: BulkPublishProductsInput) -> str
       appears on the channel at that date).
     The Online Store publication is auto-resolved once; set_active=True flips drafts to active
     first (required before publishing). Per-product errors are returned, not fatal.
+    A product held as draft in EcomTakeover is refused on its own (nothing sent for it, listed in
+    held_as_draft); the others go ahead. When the holds cannot be checked, no product is made live
+    (listed in hold_not_checked).
     """
     try:
         pub_id = params.publication_id
@@ -2880,6 +3206,10 @@ async def shopify_bulk_publish_products(params: BulkPublishProductsInput) -> str
     async def publish_one(pid: int) -> Dict[str, Any]:
         async with sem:
             try:
+                # Hold as draft: a held product is neither set active nor published (nothing sent for it).
+                why = await _hold_refusal([pid])
+                if why:
+                    return {"product_id": pid, "ok": False, "written": False, "error": why}
                 if params.set_active:
                     await _request("PUT", f"products/{pid}.json", body={"product": {"id": pid, "status": "active"}})
                 d = await _graphql(mutation, variables={"id": f"gid://shopify/Product/{pid}", "input": [pub_input]})
@@ -2899,6 +3229,7 @@ async def shopify_bulk_publish_products(params: BulkPublishProductsInput) -> str
         "publication_id": pub_id,
         "scheduled_for": params.publish_date or "now",
         "errors": failed[:20],
+        **_hold_summary(failed),
     })
 
 
@@ -4833,4 +5164,13 @@ async def shopify_get_product_category(params: GetProductCategoryInput) -> str:
 # Entrypoint
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
+    if not _hold_check_on():
+        logger.warning("Draft-hold check: OFF for this service (ETO_DRAFT_HOLD_CHECK=off): products held as draft "
+                       "in EcomTakeover can be made live through this server.")
+    elif not os.environ.get("ETO_AGENT_KEY", "").strip():
+        logger.warning("Draft-hold check: ETO_AGENT_KEY is not set: making products live (status active, publish, "
+                       "schedule) is refused until it is set. Every other write works.")
+    else:
+        logger.info(f"Draft-hold check: on ({_shop_host()} via "
+                    f"{(os.environ.get('ETO_APP_URL', '').strip() or ETO_APP_URL_DEFAULT)})")
     mcp.run(transport=MCP_TRANSPORT)
