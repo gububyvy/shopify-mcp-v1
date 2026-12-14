@@ -446,7 +446,9 @@ def _fmt(data: Any) -> str:
 # (GET {ETO_APP_URL}/api/products/draft-holds/by-shop?shop=<SHOPIFY_STORE>, header X-Agent-Key: ETO_AGENT_KEY, the
 # owner's read-only key). The proof of a hold is the product's own Shopify id in that list; nothing else holds.
 #   - held: that write is refused (HELD_SENTENCE); nothing of it is sent.
-#   - the list cannot be read (no key, the app down or slow, 401/403/5xx, a shop the key's account does not have, an
+#   - ETO_AGENT_KEY is NOT set on this service: the check is inactive (coordinator 14-12-2026: nothing may stop
+#     until the owner has set the key). Logged at start and on every live-making write (INACTIVE_SENTENCE).
+#   - the key IS set and the list cannot be read (the app down or slow, 401/403/5xx, a shop the key's account does not have, an
 #     incomplete or malformed answer): ONLY writes that can make a product live are refused (fail closed). Every
 #     other write (title, description, tags, prices, variants, images, SEO, status draft, status archived) never asks
 #     the app and keeps working.
@@ -458,7 +460,8 @@ def _fmt(data: Any) -> str:
 # and _request / _graphql judge every request themselves (the floor: a path nobody listed is caught too).
 # A good read is reused for HOLD_CACHE_SECONDS (<= 60 s), a failed one is remembered HOLD_FAIL_SECONDS and never as a
 # pass. The key is never logged or put in an answer. ETO_DRAFT_HOLD_CHECK=off turns the check off for this one
-# service (only for a store that is not in EcomTakeover at all); it is logged at start.
+# service (only for a store that is not in EcomTakeover at all); it is logged at start. At start the list is read once
+# and the outcome logged (ok, or the reason), so a wrong key or store shows in the service log at once.
 # ---------------------------------------------------------------------------
 
 import re as _re_hold
@@ -473,6 +476,7 @@ HELD_SENTENCE = "Held as draft in EcomTakeover: release the hold there first"
 UNREADABLE_SENTENCE = "Not made live: the EcomTakeover hold as draft could not be checked"
 NO_ID_SENTENCE = ("This store has products held as draft in EcomTakeover, and this write does not name the product by "
                   "its id, so it was not sent. Name the product by its id, or release the holds in EcomTakeover first")
+INACTIVE_SENTENCE = "draft-hold check inactive: ETO_AGENT_KEY not set"
 OTHER_WRITES_WORK = "Titles, descriptions, tags, prices, draft and archive still work; only making products live waits."
 
 _LIVE_STATUSES = {"ACTIVE", "UNLISTED"}
@@ -503,6 +507,10 @@ _hold_lock: Optional[asyncio.Lock] = None
 
 def _hold_check_on() -> bool:
     return os.environ.get("ETO_DRAFT_HOLD_CHECK", "on").strip().lower() not in ("off", "0", "false", "no")
+
+
+def _hold_key_set() -> bool:
+    return bool(os.environ.get("ETO_AGENT_KEY", "").strip())
 
 
 def _shop_host() -> str:
@@ -605,6 +613,10 @@ async def _refuse_if_held(product_ids: Any, unknown_target: bool = False) -> Non
     if not ids and not unknown_target:
         return
     if not _hold_check_on():
+        return
+    if not _hold_key_set():
+        what = ", ".join(sorted(ids, key=int)) if ids else "a product not named by id"
+        logger.warning(f"{INACTIVE_SENTENCE}: a live-making write for {what} was sent without checking holds.")
         return
     try:
         held = await _held_now()
@@ -5308,19 +5320,37 @@ async def shopify_get_product_category(params: GetProductCategoryInput) -> str:
         return _error(e)
 
 
+def _startup_hold_selfcheck() -> str:
+    """Read the hold list once at start and log the outcome. Never stops the server and never fills the cache (the
+    first real write reads again). Returns the logged line (for the probes)."""
+    if not _hold_check_on():
+        line = ("Draft-hold check: OFF for this service (ETO_DRAFT_HOLD_CHECK=off): products held as draft in "
+                "EcomTakeover can be made live through this server.")
+        logger.warning(line)
+        return line
+    if not _hold_key_set():
+        line = (f"{INACTIVE_SENTENCE}: products held as draft in EcomTakeover can be made live through this server "
+                f"until ETO_AGENT_KEY (a read key from the app) is set on this service.")
+        logger.warning(line)
+        return line
+    where = f"{_shop_host()} via {(os.environ.get('ETO_APP_URL', '').strip() or ETO_APP_URL_DEFAULT)}"
+    try:
+        held = asyncio.run(_fetch_hold_list())
+        line = f"Draft-hold check: on, start read ok ({where}: {len(held)} product(s) held as draft)"
+        logger.info(line)
+    except Exception as e:
+        why = str(e) if isinstance(e, _HoldUnreadable) else f"the hold list could not be read ({type(e).__name__})"
+        line = (f"Draft-hold check: on, start read FAILED ({where}: {why}). Making products live is refused while "
+                f"the list cannot be read; every other write works.")
+        logger.warning(line)
+    return line
+
+
 # ---------------------------------------------------------------------------
 # Entrypoint
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
-    if not _hold_check_on():
-        logger.warning("Draft-hold check: OFF for this service (ETO_DRAFT_HOLD_CHECK=off): products held as draft "
-                       "in EcomTakeover can be made live through this server.")
-    elif not os.environ.get("ETO_AGENT_KEY", "").strip():
-        logger.warning("Draft-hold check: ETO_AGENT_KEY is not set: making products live (status active, publish, "
-                       "schedule) is refused until it is set. Every other write works.")
-    else:
-        logger.info(f"Draft-hold check: on ({_shop_host()} via "
-                    f"{(os.environ.get('ETO_APP_URL', '').strip() or ETO_APP_URL_DEFAULT)})")
+    _startup_hold_selfcheck()
     logger.info("MCP route: %s", "on (secret path)" if SECRET_USABLE else "OFF, MCP_PATH_SECRET not set")
     import uvicorn
     app = mcp.sse_app() if MCP_TRANSPORT == "sse" else mcp.streamable_http_app()
