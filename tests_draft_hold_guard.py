@@ -7,7 +7,8 @@ GET {ETO_APP_URL}/api/products/draft-holds/by-shop?shop=<shop> with the read key
   schedule, productSet/productUpdate/productChangeStatus ACTIVE, publicationUpdate add, productDuplicate active) is
   refused and NOTHING of it is sent to Shopify;
 - a product that is not held goes through;
-- the hold list cannot be read (no key, timeout, app down, 401, 403, 500, shop not found, incomplete, malformed,
+- ETO_AGENT_KEY not set: the check is inactive, nothing is refused, a warning is logged at start and per live write;
+- the key set but the hold list cannot be read (timeout, app down, 401, 403, 500, shop not found, incomplete, malformed,
   another shop): only live-making writes are refused; title, tags, draft, archive keep working and never ask the app;
 - a live write that does not name its product by id (productSet by handle, a bulk operation) is refused when the shop
   has any hold or the list cannot be read; a new product (create) is allowed;
@@ -18,6 +19,7 @@ GET {ETO_APP_URL}/api/products/draft-holds/by-shop?shop=<shop> with the read key
 Run: python tests_draft_hold_guard.py   (no network: Shopify and the app are faked at the httpx transport)
 """
 import asyncio
+import logging
 import json
 import os
 import sys
@@ -37,6 +39,19 @@ import server  # noqa: E402
 
 server.READ_BACK_RETRY_DELAY = 0
 fouten = []
+
+
+class _Grab(logging.Handler):
+    def __init__(self):
+        super().__init__()
+        self.lines = []
+
+    def emit(self, rec):
+        self.lines.append(rec.getMessage())
+
+
+GRAB = _Grab()
+server.logger.addHandler(GRAB)
 
 
 def check(naam, ok, extra=""):
@@ -160,6 +175,17 @@ def out(x):
     return x
 
 
+async def floor_probe(kind, *a, **kw):
+    try:
+        if kind == "rest":
+            await server._request(*a, **kw)
+        else:
+            await server._graphql(*a, **kw)
+        return None
+    except server.DraftHoldRefused as e:
+        return str(e)
+
+
 print("update_product")
 fresh()
 r = out(update(product_id=HELD, status="active"))
@@ -206,13 +232,39 @@ for mode in ["timeout", "connect", "status:500", "status:401", "status:403", "st
 fresh("status:401")
 r = out(update(product_id=FREE, status="active"))
 check("401 says the key was refused (expired/revoked), key not in it", "ETO_AGENT_KEY" in r and "expired" in r and KEY not in r, r[:220])
+print("no key: the check is inactive (nothing blocked until the owner sets it)")
+for keyval in ("", "   "):
+    fresh()
+    os.environ["ETO_AGENT_KEY"] = keyval
+    GRAB.lines.clear()
+    r = out(update(product_id=HELD, status="active"))
+    check(f"no key ({keyval!r}): held product ACTIVE is sent, app never asked", len(product_puts()) == 1
+          and product_puts()[0][1]["product"]["status"] == "active" and not W.app_calls and not r.startswith("Error"), r[:220])
+    check(f"no key ({keyval!r}): a warning per live write names the reason and the product",
+          any(server.INACTIVE_SENTENCE in ln and str(HELD) in ln for ln in GRAB.lines), str(GRAB.lines[-3:]))
 fresh()
 os.environ["ETO_AGENT_KEY"] = ""
+GRAB.lines.clear()
+r = json.loads(out(run(server.shopify_bulk_publish_products(server.BulkPublishProductsInput(product_ids=[HELD, FREE])))))
+check("no key: bulk publish goes ahead for all, nothing listed as held", r["succeeded"] == 2 and not r.get("held_as_draft")
+      and not r.get("hold_not_checked") and not W.app_calls, json.dumps(r)[:300])
+fresh()
+os.environ["ETO_AGENT_KEY"] = ""
+GRAB.lines.clear()
+msg = run(floor_probe("gql", "mutation s($i: ProductSetInput!, $h: ProductSetIdentifiers) { productSet(input: $i, identifier: $h) { product { id } } }",
+                      variables={"i": {"status": "ACTIVE"}, "h": {"handle": "x"}}))
+check("no key: productSet by handle ACTIVE sent, warned", msg is None and len(W.writes) == 1
+      and any(server.INACTIVE_SENTENCE in ln for ln in GRAB.lines), msg or str(GRAB.lines))
+fresh()
+os.environ["ETO_AGENT_KEY"] = ""
+GRAB.lines.clear()
+out(update(product_id=FREE, tags="x"))
+check("no key: a tags write is sent and logs no hold warning", len(product_puts()) == 1
+      and not any(server.INACTIVE_SENTENCE in ln for ln in GRAB.lines), str(GRAB.lines))
+fresh("status:500")
 r = out(update(product_id=FREE, status="active"))
-check("no key: ACTIVE refused, names ETO_AGENT_KEY, app never asked", "NOT WRITTEN" in r and "ETO_AGENT_KEY is not set" in r
-      and not W.app_calls and not W.writes, r[:220])
-r = out(update(product_id=FREE, tags="x"))
-check("no key: tags still sent", len(product_puts()) == 1, r[:200])
+check("key set + list unreadable: ACTIVE still refused (fail closed)", "NOT WRITTEN" in r and server.UNREADABLE_SENTENCE in r
+      and not W.writes, r[:220])
 fresh("notfound")
 r = out(update(product_id=FREE, status="active"))
 check("shop not in the key's account: refused and says so", "not a store of the EcomTakeover account" in r, r[:220])
@@ -340,6 +392,29 @@ W.app_mode = "status:500"
 server._hold_cache["at"] -= server.HOLD_CACHE_SECONDS + 1
 msg = run(floor("rest", "PUT", f"products/{FREE}.json", body={"product": {"status": "active"}}))
 check("an old good list is never used after a failed re-read", msg is not None and server.UNREADABLE_SENTENCE in msg, msg or "")
+
+print("start self-check")
+fresh()
+GRAB.lines.clear()
+line = server._startup_hold_selfcheck()
+check("start, key set, app answers: 'start read ok' with the count, one app read", "start read ok" in line
+      and "1 product(s)" in line and len(W.app_calls) == 1, line)
+check("  the start read does not fill the cache", server._hold_cache["held"] is None)
+for mode in ("status:401", "timeout", "notfound"):
+    fresh(mode)
+    line = server._startup_hold_selfcheck()
+    check(f"start, key set, {mode}: 'start read FAILED' with the reason, server keeps going", "start read FAILED" in line
+          and "refused" in line, line)
+fresh()
+os.environ["ETO_AGENT_KEY"] = ""
+line = server._startup_hold_selfcheck()
+check("start, no key: says the check is inactive, app never asked", server.INACTIVE_SENTENCE in line and not W.app_calls, line)
+fresh()
+os.environ["ETO_DRAFT_HOLD_CHECK"] = "off"
+line = server._startup_hold_selfcheck()
+check("start, check off: says OFF, app never asked", "OFF" in line and not W.app_calls, line)
+os.environ.pop("ETO_DRAFT_HOLD_CHECK", None)
+all_outputs.extend(GRAB.lines)
 
 print("switch")
 fresh("status:500")
