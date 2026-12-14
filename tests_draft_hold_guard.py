@@ -345,6 +345,28 @@ cases = [
     ("bulkOperationRunMutation productUpdate, shop has holds", "gql", ("mutation b($m: String!) { bulkOperationRunMutation(mutation: $m, stagedUploadPath: \"x\") { userErrors { message } } }",), {"variables": {"m": "mutation call($input: ProductInput!) { productUpdate(input: $input) { product { id } } }"}}, True),
     ("bulkOperationRunMutation tagsAdd", "gql", ("mutation b($m: String!) { bulkOperationRunMutation(mutation: $m, stagedUploadPath: \"x\") { userErrors { message } } }",), {"variables": {"m": "mutation call($id: ID!, $tags: [String!]!) { tagsAdd(id: $id, tags: $tags) { node { id } } }"}}, False),
     ("a read query naming status ACTIVE", "gql", ("query { products(first: 5, query: \"status:ACTIVE\") { nodes { id } } }",), {}, False),
+    # reviewer 14-12-2026: the text match was too narrow
+    ("R1 productChangeStatus status from a variable {s: ACTIVE}, held", "gql", ("mutation c($id: ID!, $s: ProductStatus!) { productChangeStatus(productId: $id, status: $s) { product { id } } }",), {"variables": {"id": G(HELD), "s": "ACTIVE"}}, True),
+    ("R1b same, variable lower case 'unlisted'", "gql", ("mutation c($id: ID!, $s: ProductStatus!) { productChangeStatus(productId: $id, status: $s) { product { id } } }",), {"variables": {"id": G(HELD), "s": "unlisted"}}, True),
+    ("R1c same with {s: DRAFT}", "gql", ("mutation c($id: ID!, $s: ProductStatus!) { productChangeStatus(productId: $id, status: $s) { product { id } } }",), {"variables": {"id": G(HELD), "s": "DRAFT"}}, False),
+    ("R2 default value $s: ProductStatus = ACTIVE, no variable sent", "gql", ("mutation c($id: ID!, $s: ProductStatus = ACTIVE) { productChangeStatus(productId: $id, status: $s) { product { id } } }",), {"variables": {"id": G(HELD)}}, True),
+    ("R3 comma between name and (", "gql", (f'mutation {{ productUpdate , (product: {{id: "{G(HELD)}", status: ACTIVE}}) {{ product {{ id }} }} }}',), {}, True),
+    ("R3b comment between name and (", "gql", (f'mutation {{ productUpdate # note\n (product: {{id: "{G(HELD)}", status: ACTIVE}}) {{ product {{ id }} }} }}',), {}, True),
+    ("R3c alias + newline before (", "gql", (f'mutation {{ x: productChangeStatus\n\n(productId: "{G(HELD)}", status: ACTIVE) {{ product {{ id }} }} }}',), {}, True),
+    ("R3d status under another key in variables (productUpdate input.s)", "gql", ("mutation u($p: ProductUpdateInput!) { productUpdate(product: $p) { product { id } } }",), {"variables": {"p": {"id": G(HELD), "other": {"deep": ["Active"]}}}}, True),
+    ("R3e lower-case 'mutation' keyword", "gql", (f'MUTATION {{ productUpdate(product: {{id: "{G(HELD)}", status: ACTIVE}}) {{ product {{ id }} }} }}',), {}, True),
+    ("R3f productUpdate held, title only (no live word)", "gql", ("mutation u($p: ProductUpdateInput!) { productUpdate(product: $p) { product { id } } }",), {"variables": {"p": {"id": G(HELD), "title": "Inactive look"}}}, False),
+    ("R4 REST published: 1, held", "rest", ("PUT", f"products/{HELD}.json"), {"body": {"product": {"published": 1}}}, True),
+    ("R4b REST published: '1', held", "rest", ("PUT", f"products/{HELD}.json"), {"body": {"product": {"published": "1"}}}, True),
+    ("R4c REST published: 'yes', held", "rest", ("PUT", f"products/{HELD}.json"), {"body": {"product": {"published": "yes"}}}, True),
+    ("R4d REST published: 0 / '' / false / 'false', held", "rest", ("PUT", f"products/{HELD}.json"), {"body": {"product": {"published": 0, "published_at": "", "title": "x"}}}, False),
+    ("R4e REST published: 'false', held", "rest", ("PUT", f"products/{HELD}.json"), {"body": {"product": {"published": "false"}}}, False),
+    ("R4f REST status ' Active ' with spaces, held", "rest", ("PUT", f"products/{HELD}.json"), {"body": {"product": {"status": " Active "}}}, True),
+    ("R5 REST status in params, held", "rest", ("PUT", f"products/{HELD}.json"), {"params": {"status": "active"}, "body": {"product": {"title": "x"}}}, True),
+    ("R5b REST published=true in the path's query string, held", "rest", ("PUT", f"products/{HELD}.json?published=true"), {"body": {"product": {"title": "x"}}}, True),
+    ("R5c REST products/{id} without .json, status active, held", "rest", ("PUT", f"products/{HELD}"), {"body": {"product": {"status": "active"}}}, True),
+    ("R5d REST POST graphql.json carrying productChangeStatus ACTIVE, held", "rest", ("POST", "graphql.json"), {"body": {"query": "mutation c($id: ID!) { productChangeStatus(productId: $id, status: ACTIVE) { product { id } } }", "variables": {"id": G(HELD)}}}, True),
+    ("R5e REST params status active, NOT held", "rest", ("PUT", f"products/{FREE}.json"), {"params": {"status": "active"}, "body": {"product": {"title": "x"}}}, False),
 ]
 for name, kind, args, kw, refused in cases:
     fresh()

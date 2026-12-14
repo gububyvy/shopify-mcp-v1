@@ -300,7 +300,7 @@ async def _request(
         )
 
     # Hold as draft: a write that makes a held product live is never sent (see HOLD AS DRAFT below).
-    live_ids, live_unknown = _rest_live_targets(method, path, body)
+    live_ids, live_unknown = _rest_live_targets(method, path, body, params)
     if live_ids or live_unknown:
         await _refuse_if_held(live_ids, live_unknown)
 
@@ -481,15 +481,18 @@ OTHER_WRITES_WORK = "Titles, descriptions, tags, prices, draft and archive still
 
 _LIVE_STATUSES = {"ACTIVE", "UNLISTED"}
 _PRODUCT_GID = _re_hold.compile(r"gid://shopify/Product/(\d{1,20})")
-_STATUS_FIELDS = _re_hold.compile(r"\b(productUpdate|productSet|productCreate|productChangeStatus)\s*\(")
-_PUBLISH_FIELDS = _re_hold.compile(r"\b(publishablePublish|publishablePublishToCurrentChannel|productPublish)\s*\(")
-_DUPLICATE_FIELD = _re_hold.compile(r"\bproductDuplicate\s*\(")
-_PUBLICATION_UPDATE = _re_hold.compile(r"\bpublicationUpdate\s*\(")
-_BULK_FIELD = _re_hold.compile(r"\bbulkOperationRunMutation\s*\(")
+# Mutation names are matched as words, never with a "(" after them: a comma, comment or newline may sit between
+# the name and its arguments (reviewer 14-12-2026).
+_STATUS_FIELDS = _re_hold.compile(r"\b(productUpdate|productSet|productCreate|productChangeStatus)\b")
+_PUBLISH_FIELDS = _re_hold.compile(r"\b(publishablePublish|publishablePublishToCurrentChannel|productPublish)\b")
+_DUPLICATE_FIELD = _re_hold.compile(r"\bproductDuplicate\b")
+_PUBLICATION_UPDATE = _re_hold.compile(r"\bpublicationUpdate\b")
+_BULK_FIELD = _re_hold.compile(r"\bbulkOperationRunMutation\b")
+_LIVE_WORD = _re_hold.compile(r"\b(ACTIVE|UNLISTED)\b", _re_hold.IGNORECASE)
+_NOT_PUBLISHED = {"", "false", "0", "null", "none"}
 _BULK_LIVE = _re_hold.compile(r"\b(productUpdate|productSet|productCreate|productChangeStatus|productDuplicate|"
                               r"publishablePublish|publishablePublishToCurrentChannel|productPublish|publicationUpdate)\b")
-_INLINE_LIVE = _re_hold.compile(r"\bstatus\s*:\s*(ACTIVE|UNLISTED)\b")
-_INLINE_NEW_STATUS = _re_hold.compile(r"\bnewStatus\s*:\s*([A-Z_]+)")
+_INLINE_NEW_STATUS = _re_hold.compile(r"\bnewStatus\s*:\s*([A-Za-z_]+)", _re_hold.IGNORECASE)
 
 
 class DraftHoldRefused(RuntimeError):
@@ -639,29 +642,69 @@ async def _hold_refusal(product_ids: Any) -> Optional[str]:
     return None
 
 
-def _rest_live_targets(method: str, path: str, body: Any) -> "tuple[set, bool]":
-    """Which products a REST request makes live: PUT products/{id}.json with status active/unlisted, published true
-    or a published_at; PUT/POST product_listings/{id}.json (a channel publish). A create (POST products.json) makes a
-    new product, which cannot be held. Everything else: none."""
+def _strings(v: Any, out: list, seen: Optional[set] = None) -> list:
+    """Every string anywhere in v (dict values, list items, any depth)."""
+    seen = seen if seen is not None else set()
+    if isinstance(v, str):
+        out.append(v)
+    elif isinstance(v, (dict, list)):
+        if id(v) in seen:
+            return out
+        seen.add(id(v))
+        for x in (v.values() if isinstance(v, dict) else v):
+            _strings(x, out, seen)
+    return out
+
+
+def _any_live_string(v: Any) -> bool:
+    """Any string value anywhere in v equal to active / unlisted, whatever key it sits under."""
+    return any(x.strip().upper() in _LIVE_STATUSES for x in _strings(v, []))
+
+
+def _published_is_live(v: Any) -> bool:
+    """REST `published`: anything but false / 0 / "" / null (and their spellings) makes the product live."""
+    if v is None or v is False or v == 0:
+        return False
+    return str(v).strip().lower() not in _NOT_PUBLISHED
+
+
+def _rest_live_targets(method: str, path: str, body: Any, params: Any = None) -> "tuple[set, bool]":
+    """Which products a REST request makes live: PUT/POST products/{id}(.json) with a live status, a published value
+    that is not false/0/""/null, or a published_at; PUT/POST product_listings/{id}(.json) (a channel publish). Read
+    from the body, the body's "product", the params and the path's own query string. A POST graphql.json is judged as
+    GraphQL. A create (POST products.json) makes a new product, which cannot be held."""
     m = str(method or "").upper()
-    p = str(path or "").strip("/").split("?")[0]
-    if m not in ("PUT", "POST"):
+    raw = str(path or "").strip()
+    p, _, qs = raw.partition("?")
+    p = p.strip("/")
+    if m not in ("PUT", "POST", "PATCH"):
         return set(), False
-    listing = _re_hold.fullmatch(r"product_listings/(\d{1,20})\.json", p)
+    if _re_hold.search(r"(?:^|/)graphql(?:\.json)?$", p) and isinstance(body, dict):
+        return _graphql_live_targets(str(body.get("query") or ""), body.get("variables"))
+    listing = _re_hold.search(r"(?:^|/)product_listings/(\d{1,20})(?:\.json)?$", p)
     if listing:
         return {listing.group(1)}, False
-    upd = _re_hold.fullmatch(r"products/(\d{1,20})\.json", p)
-    if not upd or m != "PUT":
+    upd = _re_hold.search(r"(?:^|/)products/(\d{1,20})(?:\.json)?$", p)
+    if not upd:
         return set(), False
-    for part in ((body or {}).get("product") if isinstance(body, dict) else None, body):
+    parts: list = []
+    if isinstance(body, dict):
+        parts += [body.get("product"), body]
+    parts.append(params)
+    if qs:
+        from urllib.parse import parse_qsl
+        parts.append(dict(parse_qsl(qs, keep_blank_values=True)))
+    for part in parts:
         if not isinstance(part, dict):
             continue
-        status = str(part.get("status") or "").strip().upper()
-        published = part.get("published")
-        pub_at = part.get("published_at")
-        if (status in _LIVE_STATUSES or published is True or str(published).strip().lower() == "true"
-                or (pub_at is not None and str(pub_at).strip() not in ("", "None", "null", "false", "False"))):
-            return {upd.group(1)}, False
+        for k, v in part.items():
+            key = str(k).strip().lower()
+            if key == "status" and _any_live_string(v):
+                return {upd.group(1)}, False
+            if key == "published" and _published_is_live(v):
+                return {upd.group(1)}, False
+            if key == "published_at" and _published_is_live(v):
+                return {upd.group(1)}, False
     return set(), False
 
 
@@ -685,32 +728,37 @@ def _keys_with(v: Any, names: set, out: list, seen: Optional[set] = None) -> lis
 
 def _graphql_live_targets(query: str, variables: Any) -> "tuple[set, bool]":
     """Which products a GraphQL mutation makes live, and whether it makes live a product it does not name by id.
-    Over-reads on purpose: every Product id in a live-making mutation counts (a wrong match only refuses)."""
+    Over-reads on purpose (a wrong match only refuses, and only a held product or a shop with holds): a product
+    mutation is live when ACTIVE/UNLISTED appears anywhere in the query text (any case: an inline value, a variable's
+    default) or any string anywhere in the variables equals active/unlisted, whatever its key. Every Product id in the
+    query or the variables counts."""
     q = str(query or "")
-    if not _re_hold.search(r"\bmutation\b", q):
+    if not _re_hold.search(r"\bmutation\b", q, _re_hold.IGNORECASE):
         return set(), False
     var_text = json.dumps(variables, default=str) if variables else ""
     ids = set(_PRODUCT_GID.findall(q)) | set(_PRODUCT_GID.findall(var_text))
+    live_value = bool(_LIVE_WORD.search(q)) or _any_live_string(variables)
     live = False
     creates_only = False
     if _PUBLISH_FIELDS.search(q):
         live = True
-    if _PUBLICATION_UPDATE.search(q) and ("publishablesToAdd" in q or _keys_with(variables, {"publishablestoadd"}, [])):
+    if _PUBLICATION_UPDATE.search(q) and (_re_hold.search(r"publishablesToAdd", q, _re_hold.IGNORECASE)
+                                          or _keys_with(variables, {"publishablestoadd"}, [])):
         live = True
-    if _STATUS_FIELDS.search(q):
-        statuses = [str(x).strip().upper() for x in _keys_with(variables, {"status"}, []) if isinstance(x, str)]
-        if _INLINE_LIVE.search(q) or any(s in _LIVE_STATUSES for s in statuses):
-            live = True
-            # A create (productCreate, or productSet with neither a product id nor an identifier): a new product.
-            names = set(m.group(1) for m in _STATUS_FIELDS.finditer(q))
-            has_identifier = "identifier" in q or bool(_keys_with(variables, {"identifier"}, []))
-            if not ids and not has_identifier and names <= {"productCreate", "productSet"}:
-                creates_only = True
+    if _STATUS_FIELDS.search(q) and live_value:
+        live = True
+        # A create (productCreate, or productSet with neither a product id nor an identifier): a new product.
+        names = set(m.group(1) for m in _STATUS_FIELDS.finditer(q))
+        has_identifier = bool(_re_hold.search(r"identifier", q, _re_hold.IGNORECASE)
+                              or _keys_with(variables, {"identifier"}, []))
+        if not ids and not has_identifier and names <= {"productCreate", "productSet"}:
+            creates_only = True
     if _DUPLICATE_FIELD.search(q):
         ns = [str(x).strip().upper() for x in _keys_with(variables, {"newstatus"}, []) if isinstance(x, str)]
-        ns += [m.group(1) for m in _INLINE_NEW_STATUS.finditer(q)]
-        if not ns or any(s not in ("DRAFT", "ARCHIVED") for s in ns):
+        ns += [m.group(1).upper() for m in _INLINE_NEW_STATUS.finditer(q)]
+        if live_value or not ns or any(x not in ("DRAFT", "ARCHIVED") for x in ns):
             live = True
+            creates_only = False
     unknown = False
     if _BULK_FIELD.search(q) and (_BULK_LIVE.search(var_text) or _BULK_LIVE.search(_BULK_FIELD.split(q, 1)[-1])):
         live, unknown, creates_only = True, True, False
